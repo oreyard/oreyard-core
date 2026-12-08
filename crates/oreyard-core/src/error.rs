@@ -62,6 +62,9 @@ pub enum Error {
     #[error("a server called \"{name}\" already exists")]
     ServerExists { name: String },
 
+    #[error("\"{name}\" still exists; delete it with `oreyard delete {name} --with-backups`")]
+    ServerStillExists { name: String },
+
     #[error("Eclipse Temurin has no Java {major} download for this computer")]
     NoJavaDownload { major: u32 },
 

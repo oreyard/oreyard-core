@@ -198,17 +198,62 @@ impl Oreyard {
             source,
         })?;
 
-        if !with_backups {
-            return Ok(0);
+        if with_backups {
+            self.remove_backups(name)
+        } else {
+            Ok(0)
         }
-        let backups = self.backups(name)?.len();
+    }
+
+    /// Backups kept from servers that were deleted: each name with how many backups it has.
+    pub fn kept_backups(&self) -> Result<Vec<(String, usize)>> {
+        let dir = self.root.join("backups");
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(source) => return Err(Error::Read { path: dir, source }),
+        };
+
+        let mut kept = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if validate_name(&name).is_err() || self.server_dir(&name).join(CONFIG_FILE).is_file() {
+                continue;
+            }
+            let count = self.backups(&name)?.len();
+            if count > 0 {
+                kept.push((name, count));
+            }
+        }
+        kept.sort();
+        Ok(kept)
+    }
+
+    /// Deletes the kept backups of a server that no longer exists. Returns how many there were.
+    /// For a server that still exists, use [`Oreyard::delete_server`] instead.
+    pub fn delete_kept_backups(&self, name: &str) -> Result<usize> {
+        // The name becomes part of a path: check it before deleting anything.
+        validate_name(name).map_err(|_| Error::NoSuchServer {
+            name: name.to_string(),
+        })?;
+        if self.server_dir(name).join(CONFIG_FILE).is_file() {
+            return Err(Error::ServerStillExists {
+                name: name.to_string(),
+            });
+        }
+        self.remove_backups(name)
+    }
+
+    /// Removes `backups/<name>/` and returns how many backups it held.
+    fn remove_backups(&self, name: &str) -> Result<usize> {
+        let count = self.backups(name)?.len();
         let backups_dir = self.backups_dir(name);
         match fs::remove_dir_all(&backups_dir) {
             Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::Write {
                 path: backups_dir,
                 source: e,
             }),
-            _ => Ok(backups),
+            _ => Ok(count),
         }
     }
 }
@@ -386,6 +431,32 @@ mod tests {
         assert!(oreyard.list_servers().unwrap().is_empty());
         let missing = oreyard.delete_server("gone", true).unwrap_err();
         assert!(matches!(missing, Error::NoSuchServer { .. }), "{missing}");
+    }
+
+    #[test]
+    fn kept_backups_can_be_found_and_deleted() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        for name in ["old", "alive"] {
+            add_server(&oreyard, name, &paper_config());
+            fs::create_dir_all(oreyard.server_dir(name).join("world")).unwrap();
+            oreyard.backup(name).unwrap();
+        }
+        oreyard.delete_server("old", false).unwrap();
+
+        // Only the deleted server's backups count as kept.
+        assert_eq!(oreyard.kept_backups().unwrap(), [(String::from("old"), 1)]);
+
+        let refused = oreyard.delete_kept_backups("alive").unwrap_err();
+        assert!(
+            matches!(refused, Error::ServerStillExists { .. }),
+            "{refused}"
+        );
+        assert!(oreyard.delete_kept_backups("../alive").is_err());
+
+        assert_eq!(oreyard.delete_kept_backups("old").unwrap(), 1);
+        assert!(oreyard.kept_backups().unwrap().is_empty());
+        assert_eq!(oreyard.backups("alive").unwrap().len(), 1);
     }
 
     #[test]

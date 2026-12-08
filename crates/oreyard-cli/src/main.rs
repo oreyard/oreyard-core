@@ -13,6 +13,19 @@ use oreyard_core::{
     Catalog, Java, JavaSource, NewServerOptions, Oreyard, Server, ServerKind, java_to_install,
 };
 
+/// Prints a line, like `println!`, but never crashes when nobody reads the output any more.
+///
+/// In `oreyard list | head -1`, `head` closes the pipe after one line, and the next `println!`
+/// would panic with "Broken pipe". Most Unix tools let the system end them at that point instead,
+/// but that would be dangerous here: `oreyard run` must stay alive to stop its server safely. So
+/// output that can't be written is simply dropped.
+macro_rules! out {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), $($arg)*);
+    }};
+}
+
 /// Create, run and manage Minecraft servers.
 #[derive(Parser)]
 #[command(name = "oreyard", version)]
@@ -157,10 +170,20 @@ fn list() -> Result<()> {
     let servers = oreyard.list_servers()?;
 
     if servers.is_empty() {
-        println!("No servers yet. Create one with `oreyard new <name>`.");
-        println!("(Servers live in {})", oreyard.servers_dir().display());
+        out!("No servers yet. Create one with `oreyard new <name>`.");
+        out!("(Servers live in {})", oreyard.servers_dir().display());
     } else {
         print_table(&servers);
+    }
+
+    // Backups outlive `oreyard delete` on purpose; say they're there, so they aren't forgotten.
+    let kept = oreyard.kept_backups()?;
+    if !kept.is_empty() {
+        out!();
+        out!("Kept backups of deleted servers:");
+        for (name, count) in &kept {
+            out!("  {name}: {count} backup(s)  (delete with `oreyard delete {name}`)");
+        }
     }
     Ok(())
 }
@@ -232,7 +255,7 @@ fn new(
     bar.finish_and_clear();
     let server = server?;
 
-    println!(
+    out!(
         "Created \"{}\": {} {}, {} MB of memory, needs Java {}.",
         server.name,
         server.config.kind,
@@ -240,9 +263,9 @@ fn new(
         server.config.memory_mb,
         server.config.java
     );
-    println!("Folder: {}", oreyard.server_dir(name).display());
+    out!("Folder: {}", oreyard.server_dir(name).display());
     if options.offline {
-        println!(
+        out!(
             "Offline mode is on, with the whitelist. Once it runs, let each player in by typing \
              `whitelist add <their name>` in its console."
         );
@@ -257,7 +280,7 @@ fn new(
         JavaSource::System => "already on this computer",
         JavaSource::Oreyard => "installed by Oreyard",
     };
-    println!("Java {}: {} ({from})", java.major, java.path.display());
+    out!("Java {}: {} ({from})", java.major, java.path.display());
     Ok(())
 }
 
@@ -271,12 +294,15 @@ fn run(name: &str) -> Result<()> {
     }
     let java = ensure_java(&oreyard, &Catalog::new(), server.config.java)?;
 
-    println!(
+    out!(
         "Starting \"{name}\": {} {} with Java {}, {} MB of memory.",
-        server.config.kind, server.config.version, java.major, server.config.memory_mb
+        server.config.kind,
+        server.config.version,
+        java.major,
+        server.config.memory_mb
     );
     warn_if_offline(&oreyard, name);
-    println!("Type server commands here (e.g. `list`, `say hi`). Ctrl+C stops the server safely.");
+    out!("Type server commands here (e.g. `list`, `say hi`). Ctrl+C stops the server safely.");
     let process = oreyard.start_server(&server, &java)?;
 
     // Ctrl+C, closing the terminal and `kill` all land here, on a thread `ctrlc` runs for us.
@@ -314,7 +340,7 @@ fn run(name: &str) -> Result<()> {
 
     let status = process.wait()?;
     if status.success() {
-        println!("\"{name}\" stopped.");
+        out!("\"{name}\" stopped.");
         Ok(())
     } else {
         bail!("\"{name}\" stopped with an error ({status})")
@@ -324,12 +350,12 @@ fn run(name: &str) -> Result<()> {
 fn backup(name: &str) -> Result<()> {
     let oreyard = Oreyard::from_env()?;
     let backup = with_spinner(&format!("Backing up \"{name}\""), || oreyard.backup(name))?;
-    println!(
+    out!(
         "Backed up \"{name}\": {} ({})",
         backup.file_name,
         human_size(backup.size)
     );
-    println!("Folder: {}", oreyard.backups_dir(name).display());
+    out!("Folder: {}", oreyard.backups_dir(name).display());
     Ok(())
 }
 
@@ -341,13 +367,13 @@ fn restore(name: &str, wanted: Option<&str>, yes: bool) -> Result<()> {
     let Some(wanted) = wanted else {
         let backups = oreyard.backups(name)?;
         if backups.is_empty() {
-            println!("\"{name}\" has no backups yet. Make one with `oreyard backup {name}`.");
+            out!("\"{name}\" has no backups yet. Make one with `oreyard backup {name}`.");
         } else {
-            println!("Backups of \"{name}\", newest first:");
+            out!("Backups of \"{name}\", newest first:");
             for backup in &backups {
-                println!("  {}  ({})", backup.file_name, human_size(backup.size));
+                out!("  {}  ({})", backup.file_name, human_size(backup.size));
             }
-            println!("Put one back with `oreyard restore {name} <backup>`.");
+            out!("Put one back with `oreyard restore {name} <backup>`.");
         }
         return Ok(());
     };
@@ -378,15 +404,22 @@ fn restore(name: &str, wanted: Option<&str>, yes: bool) -> Result<()> {
         oreyard.restore(name, &backup.file_name)
     })?;
     if let Some(safety) = &restored.safety_backup {
-        println!("Saved the world it replaced as {}.", safety.file_name);
+        out!("Saved the world it replaced as {}.", safety.file_name);
     }
-    println!("Restored \"{name}\" from {}.", restored.backup.file_name);
+    out!("Restored \"{name}\" from {}.", restored.backup.file_name);
     Ok(())
 }
 
 fn delete(name: &str, with_backups: bool, yes: bool) -> Result<()> {
     let oreyard = Oreyard::from_env()?;
-    let server = oreyard.server(name)?;
+    let server = match oreyard.server(name) {
+        Ok(server) => server,
+        // The server is gone, but its backups may have been kept: those can be deleted too.
+        Err(error @ oreyard_core::Error::NoSuchServer { .. }) => {
+            return delete_kept_backups(&oreyard, name, with_backups, yes, error);
+        }
+        Err(error) => return Err(error.into()),
+    };
     if let Some(pid) = oreyard.running_pid(name) {
         bail!("\"{name}\" is running or busy (process {pid}); stop it first");
     }
@@ -421,13 +454,57 @@ fn delete(name: &str, with_backups: bool, yes: bool) -> Result<()> {
         oreyard.delete_server(name, with_backups)
     })?;
     if with_backups {
-        println!("Deleted \"{name}\" and its {deleted} backup(s).");
+        out!("Deleted \"{name}\" and its {deleted} backup(s).");
     } else if backup_count > 0 {
-        println!("Deleted \"{name}\". Its {backup_count} backup(s) are kept in:");
-        println!("  {}", oreyard.backups_dir(name).display());
+        out!("Deleted \"{name}\". Its {backup_count} backup(s) are kept in:");
+        out!("  {}", oreyard.backups_dir(name).display());
+        out!("Delete them later with `oreyard delete {name}`.");
     } else {
-        println!("Deleted \"{name}\".");
+        out!("Deleted \"{name}\".");
     }
+    Ok(())
+}
+
+/// `oreyard delete <name>` for a server that no longer exists but whose backups were kept.
+fn delete_kept_backups(
+    oreyard: &Oreyard,
+    name: &str,
+    with_backups: bool,
+    yes: bool,
+    no_such_server: oreyard_core::Error,
+) -> Result<()> {
+    let count = match oreyard.kept_backups()?.into_iter().find(|(n, _)| n == name) {
+        Some((_, count)) => count,
+        None => return Err(no_such_server.into()),
+    };
+    let interactive = io::stdin().is_terminal();
+
+    // `--yes` alone keeps backups everywhere else, so it must not delete them here either.
+    if !with_backups && (yes || !interactive) {
+        bail!(
+            "there is no server called \"{name}\" any more, only its {count} kept backup(s); \
+             pass --with-backups to delete them"
+        );
+    }
+    if !yes {
+        if !interactive {
+            bail!("no terminal to ask for confirmation in: pass --yes to delete without asking");
+        }
+        let confirmed = Confirm::new()
+            .with_prompt(format!(
+                "There is no server called \"{name}\" any more, only its {count} kept backup(s). \
+                 Delete them for good?"
+            ))
+            .default(false)
+            .interact()
+            .map_err(prompt_error)?;
+        if !confirmed {
+            bail!("nothing was deleted");
+        }
+    }
+
+    let deleted = oreyard.delete_kept_backups(name)?;
+    out!("Deleted the {deleted} kept backup(s) of \"{name}\".");
     Ok(())
 }
 
@@ -515,11 +592,11 @@ fn warn_if_offline(oreyard: &Oreyard, name: &str) {
     if oreyard.server_property(name, "online-mode").as_deref() != Some("false") {
         return;
     }
-    println!("Offline mode: players don't need a bought account, but anyone can use any name.");
+    out!("Offline mode: players don't need a bought account, but anyone can use any name.");
     if oreyard.server_property(name, "white-list").as_deref() == Some("true") {
-        println!("Only whitelisted players can join. Add one with `whitelist add <name>`.");
+        out!("Only whitelisted players can join. Add one with `whitelist add <name>`.");
     } else {
-        println!(
+        out!(
             "WARNING: the whitelist is off, so anyone who can reach this server can join, even \
              under your name. Turn it on by typing `whitelist on`, then `whitelist add <name>`."
         );
@@ -527,8 +604,8 @@ fn warn_if_offline(oreyard: &Oreyard, name: &str) {
 }
 
 fn ask_eula() -> Result<bool> {
-    println!("Minecraft servers may only run if you accept Mojang's EULA:");
-    println!("  https://aka.ms/MinecraftEULA");
+    out!("Minecraft servers may only run if you accept Mojang's EULA:");
+    out!("  https://aka.ms/MinecraftEULA");
     Confirm::new()
         .with_prompt("Do you accept it?")
         .default(false)
@@ -559,15 +636,19 @@ fn print_table(servers: &[Server]) {
     let version_width = column_width("VERSION", servers.iter().map(|s| s.config.version.len()));
     let kind_width = "VANILLA".len();
 
-    println!(
+    out!(
         "{:<name_width$}  {:<kind_width$}  {:<version_width$}  STATUS",
-        "NAME", "TYPE", "VERSION"
+        "NAME",
+        "TYPE",
+        "VERSION"
     );
     for server in servers {
         let status = if server.running { "running" } else { "stopped" };
-        println!(
+        out!(
             "{:<name_width$}  {:<kind_width$}  {:<version_width$}  {status}",
-            server.name, server.config.kind, server.config.version
+            server.name,
+            server.config.kind,
+            server.config.version
         );
     }
 }

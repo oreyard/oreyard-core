@@ -41,6 +41,9 @@ oreyard restore survival 2026-12-08_19-30-05   # puts one back
 oreyard delete survival       # deletes the server; asks whether to keep its backups
 ```
 
+`oreyard delete` keeps a server's backups unless you say otherwise; `oreyard list` shows them, and
+running `oreyard delete <name>` again removes them.
+
 Run `oreyard help` or `oreyard <command> --help` for every option.
 
 **Joining your server:** in Minecraft (the same version as the server), add a server with the address
