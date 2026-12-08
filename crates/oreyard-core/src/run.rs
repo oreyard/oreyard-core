@@ -1,11 +1,17 @@
-//! Running a server: the lock file that marks it as running, starting Java, and its console.
+//! Running a server: the lock file that marks it as running, starting Java, reading its
+//! console output, knowing what state it is in, and stopping it safely.
+//!
+//! The core never prints anything. Everything the server writes comes out as
+//! [`ServerEvent`]s, so the command can print them and the desktop app can show them in a window.
 
 use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::{self, JoinHandle};
 
 use crate::error::{Error, Result};
 use crate::java::Java;
@@ -14,6 +20,38 @@ use crate::{JAR_FILE, Oreyard};
 
 /// The file in a server folder that holds the running server's process ID (PID).
 pub const LOCK_FILE: &str = "oreyard.lock";
+
+/// What a running server is doing. It only moves forward: starting, running, stopping, and
+/// then one of the two ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerState {
+    /// Java has started; the world is loading.
+    Starting,
+    /// The server said it's ready: players can join.
+    Running,
+    /// A `stop` is under way; the world is being saved.
+    Stopping,
+    /// It stopped the normal way, after a `stop`.
+    Stopped,
+    /// It ended without being stopped, or with an error. `code` is Java's exit code, if it had one.
+    Crashed { code: Option<i32> },
+}
+
+impl ServerState {
+    /// Has the server ended (stopped or crashed)?
+    pub fn is_over(self) -> bool {
+        matches!(self, ServerState::Stopped | ServerState::Crashed { .. })
+    }
+}
+
+/// Something that happened in a running server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerEvent {
+    /// One line of console output.
+    Line(String),
+    /// The server moved to a new state.
+    State(ServerState),
+}
 
 impl Oreyard {
     /// The process ID of the server's Java, if the server is running right now.
@@ -26,9 +64,9 @@ impl Oreyard {
         is_server_process(pid, &dir).then_some(pid)
     }
 
-    /// Starts a server's Java. Its output goes straight to this program's terminal; commands go
-    /// in through [`ServerProcess::console`]. The lock file exists for exactly as long as the
-    /// returned [`ServerProcess`] does.
+    /// Starts a server's Java. What it prints arrives through [`ServerProcess::events`];
+    /// commands go in through [`ServerProcess::console`]. The lock file exists until Java has
+    /// ended.
     pub fn start_server(&self, server: &Server, java: &Java) -> Result<ServerProcess> {
         let dir = self.server_dir(&server.name);
         let mut lock = Lock::claim(&dir, &server.name)?;
@@ -40,6 +78,8 @@ impl Oreyard {
             .args(["-jar", JAR_FILE, "nogui"])
             .current_dir(&dir)
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             // Its own process group: Ctrl+C in the terminal reaches Oreyard but not Java, so
             // Oreyard decides how the server stops (by typing `stop`), never the terminal.
             .process_group(0)
@@ -48,57 +88,134 @@ impl Oreyard {
                 path: java.path.clone(),
                 source,
             })?;
+        lock.set_pid(child.id());
 
         let stdin = child.stdin.take().expect("stdin was set to piped");
-        lock.set_pid(child.id());
+        let stdout = child.stdout.take().expect("stdout was set to piped");
+        let stderr = child.stderr.take().expect("stderr was set to piped");
+
+        let (sender, events) = mpsc::channel();
+        let console = Console {
+            shared: Arc::new(Shared {
+                stdin: Mutex::new(stdin),
+                status: Mutex::new(Status {
+                    state: ServerState::Starting,
+                    stop_requested: false,
+                    events: Some(sender),
+                }),
+            }),
+        };
+        console
+            .shared
+            .status()
+            .emit(ServerEvent::State(ServerState::Starting));
+
+        // Two readers (normal output and error output) and one watcher that waits for the end.
+        let readers = [
+            read_output(stdout, console.clone()),
+            read_output(stderr, console.clone()),
+        ];
+        let pid = child.id();
+        let watcher = console.clone();
+        thread::spawn(move || watch(child, readers, lock, watcher));
+
         Ok(ServerProcess {
-            child,
-            console: Console {
-                stdin: Arc::new(Mutex::new(stdin)),
-            },
-            _lock: lock,
+            pid,
+            console,
+            events,
         })
     }
 }
 
 /// A server whose Java is running.
 pub struct ServerProcess {
-    child: Child,
+    pid: u32,
     console: Console,
-    /// Removes the lock file when the `ServerProcess` goes away.
-    _lock: Lock,
+    events: Receiver<ServerEvent>,
 }
 
 impl ServerProcess {
     pub fn pid(&self) -> u32 {
-        self.child.id()
+        self.pid
     }
 
-    /// A handle for typing commands into the server. Clone it to use it from other threads.
+    /// A handle for typing commands and stopping the server. Clone it to use it from other
+    /// threads.
     pub fn console(&self) -> Console {
         self.console.clone()
     }
 
-    /// Waits until the server has stopped, then removes the lock file.
-    pub fn wait(mut self) -> Result<ExitStatus> {
-        self.child.wait().map_err(Error::Process)
+    /// Everything the server does, in order: output lines and state changes. Each call waits
+    /// for the next event; the iteration ends after the last state (stopped or crashed).
+    pub fn events(&self) -> impl Iterator<Item = ServerEvent> + '_ {
+        self.events.iter()
+    }
+
+    /// Waits until the server has ended, skipping its output, and says how it ended.
+    pub fn wait(self) -> ServerState {
+        let mut last = self.console.state();
+        for event in self.events.iter() {
+            if let ServerEvent::State(state) = event {
+                last = state;
+            }
+        }
+        last
     }
 }
 
-/// Types commands into a running server's console.
+/// Types commands into a running server and stops it.
 ///
-/// `Arc` lets several threads own the same console (the keyboard reader and the Ctrl+C
-/// handler); `Mutex` makes sure only one of them writes at a time, so lines never mix.
+/// Every clone shares the same server: `Arc` lets several threads own it (the keyboard
+/// reader, the Ctrl+C handler, the output readers), and each `Mutex` lets one of them at a
+/// time change what it guards, so lines never mix and states never jump back.
 #[derive(Clone)]
 pub struct Console {
-    stdin: Arc<Mutex<ChildStdin>>,
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    stdin: Mutex<ChildStdin>,
+    status: Mutex<Status>,
+}
+
+struct Status {
+    state: ServerState,
+    /// Someone asked for a stop. Kept so a `stop` lost during startup can be sent again.
+    stop_requested: bool,
+    /// Where events go. `None` once the server has ended, which closes the channel.
+    events: Option<Sender<ServerEvent>>,
+}
+
+impl Shared {
+    fn status(&self) -> MutexGuard<'_, Status> {
+        // A panic in another thread while holding the lock doesn't make the status unusable.
+        self.status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Status {
+    fn emit(&self, event: ServerEvent) {
+        if let Some(events) = &self.events {
+            // Nobody listening any more is fine: the server keeps running regardless.
+            let _ = events.send(event);
+        }
+    }
+
+    fn set_state(&mut self, state: ServerState) {
+        if self.state != state && !self.state.is_over() {
+            self.state = state;
+            self.emit(ServerEvent::State(state));
+        }
+    }
 }
 
 impl Console {
-    /// Sends one command, e.g. `"stop"` or `"say hello"`.
+    /// Sends one command, e.g. `"say hello"`.
     pub fn send(&self, command: &str) -> Result<()> {
-        // A panic in another thread while holding the lock doesn't make the pipe unusable.
         let mut stdin = self
+            .shared
             .stdin
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -106,6 +223,102 @@ impl Console {
             .and_then(|()| stdin.flush())
             .map_err(|_| Error::ConsoleClosed)
     }
+
+    /// Stops the server safely: types `stop`, which saves the world first. It never kills
+    /// Java. Calling it again sends `stop` again, which does no harm.
+    ///
+    /// A `stop` that arrives while the server is still starting can get lost (Paper 26.3
+    /// fails on it), so it is sent once more as soon as the server says it's ready.
+    pub fn stop(&self) -> Result<()> {
+        {
+            let mut status = self.shared.status();
+            status.stop_requested = true;
+            if matches!(status.state, ServerState::Starting | ServerState::Running) {
+                status.set_state(ServerState::Stopping);
+            }
+        }
+        self.send("stop")
+    }
+
+    /// What the server is doing right now.
+    pub fn state(&self) -> ServerState {
+        self.shared.status().state
+    }
+
+    /// Handles one line of output: passes it on and notices when the server is ready or
+    /// stopping.
+    fn on_line(&self, line: String) {
+        let message = log_message(&line);
+        let ready = message.starts_with("Done (") && message.contains("For help, type");
+        let stopping = message == "Stopping server" || message == "Stopping the server";
+
+        let mut resend_stop = false;
+        {
+            let mut status = self.shared.status();
+            status.emit(ServerEvent::Line(line));
+            if ready {
+                if status.stop_requested {
+                    resend_stop = true;
+                } else {
+                    status.set_state(ServerState::Running);
+                }
+            }
+            if stopping {
+                status.set_state(ServerState::Stopping);
+            }
+        }
+        // Outside the status lock: writing to Java can wait, and nothing else should.
+        if resend_stop {
+            let _ = self.send("stop");
+        }
+    }
+}
+
+/// The text after the log prefix, e.g. `Done (8.2s)! …` from
+/// `[19:38:44] [Server thread/INFO]: Done (8.2s)! …`. A player's chat always starts with their
+/// name in `<…>`, so chat can never look like one of the server's own messages.
+fn log_message(line: &str) -> &str {
+    line.split_once("]: ").map_or(line, |(_, message)| message)
+}
+
+/// Reads one of Java's outputs line by line on its own thread, until Java closes it.
+fn read_output(output: impl Read + Send + 'static, console: Console) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(output);
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            match reader.read_until(b'\n', &mut bytes) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    // Not every Java writes valid UTF-8; a bad byte becomes "�" instead of an error.
+                    let line = String::from_utf8_lossy(&bytes);
+                    console.on_line(line.trim_end_matches(['\r', '\n']).to_string());
+                }
+            }
+        }
+    })
+}
+
+/// Waits for Java to end, then reports how it ended and closes the event channel.
+fn watch(mut child: Child, readers: [JoinHandle<()>; 2], lock: Lock, console: Console) {
+    // Readers first: when Java ends, they finish its last lines, so no output gets lost.
+    for reader in readers {
+        let _ = reader.join();
+    }
+    let exit = child.wait();
+    // The server has really ended: it's no longer running for anyone who asks.
+    drop(lock);
+
+    let mut status = console.shared.status();
+    let end = match exit {
+        Ok(exit) if exit.success() && status.state == ServerState::Stopping => ServerState::Stopped,
+        Ok(exit) => ServerState::Crashed { code: exit.code() },
+        Err(_) => ServerState::Crashed { code: None },
+    };
+    status.set_state(end);
+    // Dropping the last sender ends `ServerProcess::events`.
+    status.events = None;
 }
 
 /// The lock file of one server while it runs.
@@ -193,11 +406,13 @@ mod tests {
     use crate::server::{CONFIG_FILE, ServerConfig, ServerKind};
     use std::os::unix::fs::PermissionsExt;
 
-    /// A pretend `java` that behaves like a server console: it runs until it reads `stop`.
-    fn fake_java(dir: &Path) -> Java {
-        let path = dir.join("fake-java");
-        let script =
-            "#!/bin/sh\nwhile read line; do [ \"$line\" = stop ] && exit 0; done\nexit 3\n";
+    const DONE: &str = r#"[12:00:00] [Server thread/INFO]: Done (0.1s)! For help, type "help""#;
+
+    /// A pretend `java`: a shell script given as `body`. `$DONE` holds the line a real server
+    /// prints when it's ready.
+    fn fake_java(dir: &Path, name: &str, body: &str) -> Java {
+        let path = dir.join(name);
+        let script = format!("#!/bin/sh\nDONE='{DONE}'\n{body}\n");
         fs::write(&path, script).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         Java {
@@ -205,6 +420,20 @@ mod tests {
             major: 21,
             source: JavaSource::System,
         }
+    }
+
+    /// Behaves like a server: says it's ready, then runs until it reads `stop`.
+    fn server_java(dir: &Path) -> Java {
+        fake_java(
+            dir,
+            "server-java",
+            r#"echo "$DONE"
+while read line; do
+  if [ "$line" = stop ]; then echo '[12:00:01] [Server thread/INFO]: Stopping server'; exit 0; fi
+  echo "[12:00:01] [Server thread/INFO]: got $line"
+done
+exit 3"#,
+        )
     }
 
     fn make_server(oreyard: &Oreyard, name: &str) -> Server {
@@ -224,12 +453,32 @@ mod tests {
         }
     }
 
+    fn states(events: &[ServerEvent]) -> Vec<ServerState> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ServerEvent::State(state) => Some(*state),
+                ServerEvent::Line(_) => None,
+            })
+            .collect()
+    }
+
+    fn lines(events: &[ServerEvent]) -> Vec<&str> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ServerEvent::Line(line) => Some(line.as_str()),
+                ServerEvent::State(_) => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn runs_until_stop_and_removes_the_lock() {
         let temp = tempfile::tempdir().unwrap();
         let oreyard = Oreyard::at(temp.path());
         let server = make_server(&oreyard, "survival");
-        let java = fake_java(temp.path());
+        let java = server_java(temp.path());
 
         let process = oreyard.start_server(&server, &java).unwrap();
         assert_eq!(oreyard.running_pid("survival"), Some(process.pid()));
@@ -238,10 +487,85 @@ mod tests {
         let second = oreyard.start_server(&server, &java).err().unwrap();
         assert!(matches!(second, Error::AlreadyRunning { .. }), "{second}");
 
-        process.console().send("stop").unwrap();
-        assert!(process.wait().unwrap().success());
+        let console = process.console();
+        let mut events = Vec::new();
+        for event in process.events() {
+            // Once it's ready, type a command, then stop it.
+            if event == ServerEvent::State(ServerState::Running) {
+                console.send("list").unwrap();
+                console.stop().unwrap();
+            }
+            events.push(event);
+        }
+
+        use ServerState::*;
+        assert_eq!(states(&events), [Starting, Running, Stopping, Stopped]);
+        assert_eq!(
+            lines(&events),
+            [
+                DONE,
+                "[12:00:01] [Server thread/INFO]: got list",
+                "[12:00:01] [Server thread/INFO]: Stopping server",
+            ]
+        );
+        assert_eq!(console.state(), Stopped);
         assert_eq!(oreyard.running_pid("survival"), None);
         assert!(!oreyard.server_dir("survival").join(LOCK_FILE).exists());
+    }
+
+    #[test]
+    fn stop_lost_during_startup_is_sent_again() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        let server = make_server(&oreyard, "slow");
+        // Like Paper 26.3: the first line typed while starting is swallowed.
+        let java = fake_java(
+            temp.path(),
+            "slow-java",
+            r#"read swallowed
+echo "$DONE"
+while read line; do [ "$line" = stop ] && exit 0; done
+exit 3"#,
+        );
+
+        let process = oreyard.start_server(&server, &java).unwrap();
+        process.console().stop().unwrap();
+        assert_eq!(process.wait(), ServerState::Stopped);
+    }
+
+    #[test]
+    fn ending_without_stop_is_a_crash() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        let server = make_server(&oreyard, "broken");
+        let java = fake_java(
+            temp.path(),
+            "crash-java",
+            "echo 'Exception in thread main' >&2\nexit 1",
+        );
+
+        let process = oreyard.start_server(&server, &java).unwrap();
+        let events: Vec<_> = process.events().collect();
+        // Error output arrives too.
+        assert_eq!(lines(&events), ["Exception in thread main"]);
+        assert_eq!(
+            states(&events),
+            [
+                ServerState::Starting,
+                ServerState::Crashed { code: Some(1) }
+            ]
+        );
+        assert_eq!(oreyard.running_pid("broken"), None);
+    }
+
+    #[test]
+    fn chat_does_not_look_like_the_server() {
+        assert_eq!(log_message(DONE), r#"Done (0.1s)! For help, type "help""#);
+        assert_eq!(
+            log_message("[12:00:00] [Server thread/INFO]: <Steve> Stopping server"),
+            "<Steve> Stopping server"
+        );
+        assert_eq!(log_message("no prefix"), "no prefix");
     }
 
     #[test]
@@ -260,9 +584,9 @@ mod tests {
 
         // Starting replaces the stale lock.
         let process = oreyard
-            .start_server(&server, &fake_java(temp.path()))
+            .start_server(&server, &server_java(temp.path()))
             .unwrap();
-        process.console().send("stop").unwrap();
-        assert!(process.wait().unwrap().success());
+        process.console().stop().unwrap();
+        assert_eq!(process.wait(), ServerState::Stopped);
     }
 }

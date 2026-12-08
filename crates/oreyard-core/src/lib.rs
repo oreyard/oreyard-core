@@ -18,7 +18,7 @@ pub use catalog::{Catalog, Checksum, JavaDownload, ServerJar};
 pub use error::{Error, Result};
 pub use java::{Java, JavaSource, java_to_install};
 pub use properties::PROPERTIES_FILE;
-pub use run::{Console, LOCK_FILE, ServerProcess};
+pub use run::{Console, LOCK_FILE, ServerEvent, ServerProcess, ServerState};
 pub use server::{CONFIG_FILE, Server, ServerConfig, ServerKind};
 
 /// Oreyard's data folder, normally `~/.local/share/oreyard/`, and everything kept in it.

@@ -10,7 +10,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use dialoguer::{Confirm, Input, Select};
 use indicatif::{ProgressBar, ProgressStyle};
 use oreyard_core::{
-    Catalog, Java, JavaSource, NewServerOptions, Oreyard, Server, ServerKind, java_to_install,
+    Catalog, Java, JavaSource, NewServerOptions, Oreyard, Server, ServerEvent, ServerKind,
+    ServerState, java_to_install,
 };
 
 /// Prints a line, like `println!`, but never crashes when nobody reads the output any more.
@@ -306,9 +307,8 @@ fn run(name: &str) -> Result<()> {
     let process = oreyard.start_server(&server, &java)?;
 
     // Ctrl+C, closing the terminal and `kill` all land here, on a thread `ctrlc` runs for us.
-    // Each one types `stop`, which saves the world. Every press sends it again, because a
-    // `stop` can get lost: Paper 26.3 fails on one that arrives while it is still starting up.
-    // An extra `stop` while the server is already shutting down does nothing.
+    // Each one asks the core to stop the server, which types `stop` and so saves the world.
+    // Pressing again sends `stop` again, which does no harm.
     let console = process.console();
     let server_name = name.to_string();
     let mut presses = 0;
@@ -321,29 +321,47 @@ fn run(name: &str) -> Result<()> {
                 "Sent `stop` again to \"{server_name}\"; wait for the world to finish saving."
             );
         }
-        if console.send("stop").is_err() {
+        if console.stop().is_err() {
             eprintln!("The server is no longer reading commands; it is already shutting down.");
         }
     })?;
 
-    // A second thread passes each line typed on the keyboard to the server. When the server
-    // stops, the main thread returns and the program ends, taking this thread with it.
+    // A second thread passes each line typed on the keyboard to the server. A typed `stop`
+    // goes through the core too, so it is sent again if the server was still starting.
     let console = process.console();
     thread::spawn(move || {
         for line in io::stdin().lines() {
             let Ok(line) = line else { break };
-            if console.send(&line).is_err() {
+            let sent = if line.trim() == "stop" {
+                console.stop()
+            } else {
+                console.send(&line)
+            };
+            if sent.is_err() {
                 break;
             }
         }
     });
 
-    let status = process.wait()?;
-    if status.success() {
-        out!("\"{name}\" stopped.");
-        Ok(())
-    } else {
-        bail!("\"{name}\" stopped with an error ({status})")
+    // The main thread prints what the server says until it has ended.
+    let mut end = ServerState::Crashed { code: None };
+    for event in process.events() {
+        match event {
+            ServerEvent::Line(line) => out!("{line}"),
+            ServerEvent::State(state) => end = state,
+        }
+    }
+    match end {
+        ServerState::Stopped => {
+            out!("\"{name}\" stopped.");
+            Ok(())
+        }
+        ServerState::Crashed { code: Some(code) } => {
+            bail!(
+                "\"{name}\" ended on its own with an error (exit code {code}); see the lines above"
+            )
+        }
+        _ => bail!("\"{name}\" ended on its own, without being stopped; see the lines above"),
     }
 }
 
