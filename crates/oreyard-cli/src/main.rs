@@ -1,7 +1,9 @@
 //! The `oreyard` command: a thin layer over `oreyard-core`.
 
+use std::process::ExitCode;
+
 use clap::{Parser, Subcommand};
-use oreyard_core::{Server, list_servers};
+use oreyard_core::{Oreyard, Server};
 
 /// Create, run and manage Minecraft servers.
 #[derive(Parser)]
@@ -18,31 +20,51 @@ enum Command {
     List,
 }
 
-fn main() {
+fn main() -> ExitCode {
     let cli = Cli::parse();
 
-    match cli.command {
-        Command::List => print_list(&list_servers()),
+    let result = match cli.command {
+        Command::List => list(),
+    };
+
+    // Every command returns a `Result`. Errors end up here, once, as a message and exit code 1.
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
     }
 }
 
-/// Prints servers as a table whose columns fit the longest value.
-fn print_list(servers: &[Server]) {
+fn list() -> oreyard_core::Result<()> {
+    let oreyard = Oreyard::from_env()?;
+    let servers = oreyard.list_servers()?;
+
     if servers.is_empty() {
         println!("No servers yet. Create one with `oreyard new <name>`.");
-        return;
+        println!("(Servers live in {})", oreyard.servers_dir().display());
+    } else {
+        print_table(&servers);
     }
+    Ok(())
+}
 
+/// Prints servers as a table whose columns fit the longest value.
+fn print_table(servers: &[Server]) {
     let name_width = column_width("NAME", servers.iter().map(|s| s.name.len()));
-    let version_width = column_width("VERSION", servers.iter().map(|s| s.version.len()));
+    let version_width = column_width("VERSION", servers.iter().map(|s| s.config.version.len()));
     let kind_width = "VANILLA".len();
 
-    println!("{:<name_width$}  {:<kind_width$}  {:<version_width$}  STATUS", "NAME", "TYPE", "VERSION");
+    println!(
+        "{:<name_width$}  {:<kind_width$}  {:<version_width$}  STATUS",
+        "NAME", "TYPE", "VERSION"
+    );
     for server in servers {
         let status = if server.running { "running" } else { "stopped" };
         println!(
             "{:<name_width$}  {:<kind_width$}  {:<version_width$}  {status}",
-            server.name, server.kind, server.version
+            server.name, server.config.kind, server.config.version
         );
     }
 }
