@@ -109,7 +109,7 @@ impl Console {
 }
 
 /// The lock file of one server while it runs.
-struct Lock {
+pub(crate) struct Lock {
     path: PathBuf,
 }
 
@@ -119,7 +119,7 @@ impl Lock {
     /// `create_new` only succeeds if the file doesn't exist yet, so of two `oreyard run`s
     /// started at the same moment, exactly one wins. Until Java has started, the lock holds
     /// this program's own PID.
-    fn claim(dir: &Path, name: &str) -> Result<Lock> {
+    pub(crate) fn claim(dir: &Path, name: &str) -> Result<Lock> {
         let path = dir.join(LOCK_FILE);
         // Two tries: the first may find a stale lock and remove it.
         for _ in 0..2 {

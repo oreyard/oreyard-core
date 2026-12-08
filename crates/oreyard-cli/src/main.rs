@@ -52,6 +52,25 @@ enum Command {
         /// The server's name
         name: String,
     },
+
+    /// Pack a server's world into a dated backup. The server must be stopped
+    Backup {
+        /// The server's name
+        name: String,
+    },
+
+    /// Put a backup back. Without <BACKUP>, lists the server's backups
+    Restore {
+        /// The server's name
+        name: String,
+
+        /// The backup's file name, or just its date part, e.g. 2026-12-08_19-30-05
+        backup: Option<String>,
+
+        /// Don't ask before replacing the world (it is still backed up first)
+        #[arg(long, short)]
+        yes: bool,
+    },
 }
 
 /// The `--type` values. Kept here so the core doesn't depend on clap.
@@ -89,6 +108,8 @@ fn main() -> ExitCode {
             accept_eula,
         ),
         Command::Run { name } => run(&name),
+        Command::Backup { name } => backup(&name),
+        Command::Restore { name, backup, yes } => restore(&name, backup.as_deref(), yes),
     };
 
     // Every command returns a `Result`. Errors end up here, once, as a message and exit code 1.
@@ -203,7 +224,9 @@ fn run(name: &str) -> Result<()> {
     let oreyard = Oreyard::from_env()?;
     let server = oreyard.server(name)?;
     if let Some(pid) = oreyard.running_pid(name) {
-        bail!("\"{name}\" is already running (process {pid}), probably in another terminal");
+        bail!(
+            "\"{name}\" is already running or busy (process {pid}), probably in another terminal"
+        );
     }
     let java = ensure_java(&oreyard, &Catalog::new(), server.config.java)?;
 
@@ -247,6 +270,82 @@ fn run(name: &str) -> Result<()> {
         Ok(())
     } else {
         bail!("\"{name}\" stopped with an error ({status})")
+    }
+}
+
+fn backup(name: &str) -> Result<()> {
+    let oreyard = Oreyard::from_env()?;
+    let backup = with_spinner(&format!("Backing up \"{name}\""), || oreyard.backup(name))?;
+    println!(
+        "Backed up \"{name}\": {} ({})",
+        backup.file_name,
+        human_size(backup.size)
+    );
+    println!("Folder: {}", oreyard.backups_dir(name).display());
+    Ok(())
+}
+
+fn restore(name: &str, wanted: Option<&str>, yes: bool) -> Result<()> {
+    let oreyard = Oreyard::from_env()?;
+    oreyard.server(name)?;
+
+    // No backup named: show which ones there are.
+    let Some(wanted) = wanted else {
+        let backups = oreyard.backups(name)?;
+        if backups.is_empty() {
+            println!("\"{name}\" has no backups yet. Make one with `oreyard backup {name}`.");
+        } else {
+            println!("Backups of \"{name}\", newest first:");
+            for backup in &backups {
+                println!("  {}  ({})", backup.file_name, human_size(backup.size));
+            }
+            println!("Put one back with `oreyard restore {name} <backup>`.");
+        }
+        return Ok(());
+    };
+
+    // Check everything that can be checked before asking, so a "yes" isn't wasted.
+    let backup = oreyard.find_backup(name, wanted)?;
+    if let Some(pid) = oreyard.running_pid(name) {
+        bail!("\"{name}\" is running or busy (process {pid}); stop it first");
+    }
+    if !yes {
+        if !io::stdin().is_terminal() {
+            bail!("no terminal to ask for confirmation in: pass --yes to restore without asking");
+        }
+        let confirmed = Confirm::new()
+            .with_prompt(format!(
+                "Replace the world of \"{name}\" with {}? The current world is backed up first",
+                backup.file_name
+            ))
+            .default(false)
+            .interact()
+            .map_err(prompt_error)?;
+        if !confirmed {
+            bail!("nothing was restored");
+        }
+    }
+
+    let restored = with_spinner(&format!("Restoring \"{name}\""), || {
+        oreyard.restore(name, &backup.file_name)
+    })?;
+    if let Some(safety) = &restored.safety_backup {
+        println!("Saved the world it replaced as {}.", safety.file_name);
+    }
+    println!("Restored \"{name}\" from {}.", restored.backup.file_name);
+    Ok(())
+}
+
+/// Sizes as people read them: "812 KB", "61.8 MB", "1.2 GB".
+fn human_size(bytes: u64) -> String {
+    const KB: f64 = 1000.0;
+    let bytes = bytes as f64;
+    if bytes < KB * KB {
+        format!("{:.0} KB", (bytes / KB).ceil())
+    } else if bytes < KB * KB * KB {
+        format!("{:.1} MB", bytes / (KB * KB))
+    } else {
+        format!("{:.1} GB", bytes / (KB * KB * KB))
     }
 }
 

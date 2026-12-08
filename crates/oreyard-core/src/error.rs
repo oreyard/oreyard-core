@@ -71,7 +71,7 @@ pub enum Error {
     #[error("there is no server called \"{name}\" (see `oreyard list`)")]
     NoSuchServer { name: String },
 
-    #[error("\"{name}\" is already running (process {pid}), probably in another terminal")]
+    #[error("\"{name}\" is running or busy (process {pid}); stop it first")]
     AlreadyRunning { name: String, pid: u32 },
 
     #[error("could not start {}: {source}", path.display())]
@@ -85,6 +85,18 @@ pub enum Error {
 
     #[error("the server is no longer reading commands")]
     ConsoleClosed,
+
+    #[error("\"{name}\" has no world yet; run it once first")]
+    NoWorld { name: String },
+
+    #[error("\"{name}\" has no backup \"{backup}\" (see `oreyard restore {name}`)")]
+    NoSuchBackup { name: String, backup: String },
+
+    #[error("{} holds no world folders", path.display())]
+    BadBackup { path: PathBuf },
+
+    #[error("level-name \"{level}\" in server.properties is not a plain folder name")]
+    BadLevelName { level: String },
 
     #[error("{} was installed but does not run", path.display())]
     JavaDoesNotRun { path: PathBuf },
