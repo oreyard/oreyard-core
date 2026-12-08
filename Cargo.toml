@@ -1,0 +1,3 @@
+[workspace]
+resolver = "3"
+members = ["crates/oreyard-cli","crates/oreyard-core"]
