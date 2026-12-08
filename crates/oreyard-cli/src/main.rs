@@ -1,9 +1,14 @@
 //! The `oreyard` command: a thin layer over `oreyard-core`.
 
+use std::io::IsTerminal;
 use std::process::ExitCode;
+use std::time::Duration;
 
-use clap::{Parser, Subcommand};
-use oreyard_core::{Oreyard, Server};
+use anyhow::{Result, anyhow, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use dialoguer::{Confirm, Input, Select};
+use indicatif::{ProgressBar, ProgressStyle};
+use oreyard_core::{Catalog, Oreyard, Server, ServerKind};
 
 /// Create, run and manage Minecraft servers.
 #[derive(Parser)]
@@ -18,6 +23,44 @@ struct Cli {
 enum Command {
     /// Show all servers
     List,
+
+    /// Create a new server. Asks for anything not given as an option
+    New {
+        /// The server's name: lowercase letters, digits, - and _
+        name: String,
+
+        /// Server type
+        #[arg(long = "type", value_enum)]
+        kind: Option<KindArg>,
+
+        /// Minecraft version, e.g. 26.3 (default: the latest release)
+        #[arg(long)]
+        version: Option<String>,
+
+        /// Memory for the server, in megabytes
+        #[arg(long, default_value_t = 2048, value_parser = clap::value_parser!(u32).range(512..))]
+        memory: u32,
+
+        /// Accept Mojang's EULA (https://aka.ms/MinecraftEULA) without being asked
+        #[arg(long)]
+        accept_eula: bool,
+    },
+}
+
+/// The `--type` values. Kept here so the core doesn't depend on clap.
+#[derive(Clone, Copy, ValueEnum)]
+enum KindArg {
+    Paper,
+    Vanilla,
+}
+
+impl From<KindArg> for ServerKind {
+    fn from(kind: KindArg) -> ServerKind {
+        match kind {
+            KindArg::Paper => ServerKind::Paper,
+            KindArg::Vanilla => ServerKind::Vanilla,
+        }
+    }
 }
 
 fn main() -> ExitCode {
@@ -25,6 +68,19 @@ fn main() -> ExitCode {
 
     let result = match cli.command {
         Command::List => list(),
+        Command::New {
+            name,
+            kind,
+            version,
+            memory,
+            accept_eula,
+        } => new(
+            &name,
+            kind.map(ServerKind::from),
+            version,
+            memory,
+            accept_eula,
+        ),
     };
 
     // Every command returns a `Result`. Errors end up here, once, as a message and exit code 1.
@@ -37,7 +93,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn list() -> oreyard_core::Result<()> {
+fn list() -> Result<()> {
     let oreyard = Oreyard::from_env()?;
     let servers = oreyard.list_servers()?;
 
@@ -48,6 +104,133 @@ fn list() -> oreyard_core::Result<()> {
         print_table(&servers);
     }
     Ok(())
+}
+
+fn new(
+    name: &str,
+    kind: Option<ServerKind>,
+    version: Option<String>,
+    memory_mb: u32,
+    accept_eula: bool,
+) -> Result<()> {
+    let oreyard = Oreyard::from_env()?;
+    // Check the name first, so nobody answers questions for a name that can't be used.
+    oreyard.check_new_name(name)?;
+
+    // Questions need a terminal. In a script, options replace them; check that before any
+    // downloading starts. A missing version needs no question: it means the latest release.
+    let interactive = std::io::stdin().is_terminal();
+    if !interactive {
+        if kind.is_none() {
+            bail!("no terminal to ask for the server type in: pass --type paper or --type vanilla");
+        }
+        if !accept_eula {
+            bail!(
+                "no terminal to ask about Mojang's EULA (https://aka.ms/MinecraftEULA) in: \
+                 pass --accept-eula to accept it"
+            );
+        }
+    }
+    let catalog = Catalog::new();
+
+    let kind = match kind {
+        Some(kind) => kind,
+        None => ask_kind()?,
+    };
+
+    let version = match version {
+        Some(version) => version,
+        None => {
+            let latest = with_spinner("Looking up the latest version", || {
+                catalog.latest_version(kind)
+            })?;
+            if interactive {
+                ask_version(&latest)?
+            } else {
+                latest
+            }
+        }
+    };
+
+    // Look the version up before the EULA question, so a typo is caught straight away.
+    let jar = with_spinner(&format!("Finding {kind} {version}"), || {
+        catalog.find_jar(kind, &version)
+    })?;
+
+    if !accept_eula && !ask_eula()? {
+        bail!("Mojang's EULA was not accepted, so no server was created");
+    }
+
+    let bar = ProgressBar::new(jar.size);
+    bar.set_style(
+        ProgressStyle::with_template("Downloading {msg} [{bar:30}] {bytes}/{total_bytes} ({eta})")?
+            .progress_chars("=> "),
+    );
+    bar.set_message(format!("{kind} {version}"));
+    let server = oreyard.create_server(name, &jar, memory_mb, &catalog, |bytes| {
+        bar.set_position(bytes)
+    });
+    bar.finish_and_clear();
+    let server = server?;
+
+    println!(
+        "Created \"{}\": {} {}, {} MB of memory, needs Java {}.",
+        server.name,
+        server.config.kind,
+        server.config.version,
+        server.config.memory_mb,
+        server.config.java
+    );
+    println!("Folder: {}", oreyard.server_dir(name).display());
+    Ok(())
+}
+
+fn ask_kind() -> Result<ServerKind> {
+    let choice = Select::new()
+        .with_prompt("Server type")
+        .items([
+            "Paper   (faster, supports plugins)",
+            "Vanilla (Mojang's own server)",
+        ])
+        .default(0)
+        .interact()
+        .map_err(prompt_error)?;
+    Ok([ServerKind::Paper, ServerKind::Vanilla][choice])
+}
+
+fn ask_version(latest: &str) -> Result<String> {
+    Input::new()
+        .with_prompt("Minecraft version")
+        .default(latest.to_string())
+        .interact_text()
+        .map_err(prompt_error)
+}
+
+fn ask_eula() -> Result<bool> {
+    println!("Minecraft servers may only run if you accept Mojang's EULA:");
+    println!("  https://aka.ms/MinecraftEULA");
+    Confirm::new()
+        .with_prompt("Do you accept it?")
+        .default(false)
+        .interact()
+        .map_err(prompt_error)
+}
+
+fn prompt_error(error: dialoguer::Error) -> anyhow::Error {
+    anyhow!("could not read your answer: {error}")
+}
+
+/// Shows a spinner with `message` while `work` runs.
+fn with_spinner<T>(
+    message: &str,
+    work: impl FnOnce() -> oreyard_core::Result<T>,
+) -> oreyard_core::Result<T> {
+    let spinner = ProgressBar::new_spinner();
+    spinner.set_message(format!("{message}..."));
+    spinner.enable_steady_tick(Duration::from_millis(100));
+    let result = work();
+    spinner.finish_and_clear();
+    result
 }
 
 /// Prints servers as a table whose columns fit the longest value.

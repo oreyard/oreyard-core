@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::server::ServerKind;
+
 /// An error from the Oreyard core. Each variant's `#[error(...)]` line is the message users see.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -28,6 +30,37 @@ pub enum Error {
 
     #[error("could not turn the server settings into TOML: {0}")]
     Serialize(#[from] toml::ser::Error),
+
+    #[error("request to {url} failed: {source}")]
+    Http {
+        url: String,
+        // Boxed because `ureq::Error` is large, and every `Result` would carry its size.
+        source: Box<ureq::Error>,
+    },
+
+    #[error("download from {url} broke off: {source}")]
+    Download { url: String, source: std::io::Error },
+
+    #[error("the download from {url} was damaged (checksum mismatch); try again")]
+    ChecksumMismatch { url: String },
+
+    #[error("{kind} has no release called \"{version}\" (Oreyard supports full releases only)")]
+    UnknownVersion { kind: ServerKind, version: String },
+
+    #[error("Paper {version} has no stable build yet; pick an older version")]
+    NoStableBuild { version: String },
+
+    #[error("Minecraft {version} has no server download")]
+    NoServerJar { version: String },
+
+    #[error("could not find the latest {0} version")]
+    NoLatestVersion(ServerKind),
+
+    #[error("\"{name}\" can't be a server name: {reason}")]
+    InvalidName { name: String, reason: &'static str },
+
+    #[error("a server called \"{name}\" already exists")]
+    ServerExists { name: String },
 }
 
 /// Shorthand: `Result<T>` in the core means `Result<T, Error>`.

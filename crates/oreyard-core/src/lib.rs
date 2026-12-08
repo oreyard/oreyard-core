@@ -1,6 +1,7 @@
 //! The Oreyard core: the real logic for creating, running and managing Minecraft servers.
 //! The `oreyard` command uses it now; the desktop app and the cloud panel will later.
 
+mod catalog;
 mod error;
 mod server;
 
@@ -8,6 +9,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+pub use catalog::{Catalog, Checksum, ServerJar};
 pub use error::{Error, Result};
 pub use server::{CONFIG_FILE, Server, ServerConfig, ServerKind};
 
@@ -78,6 +80,115 @@ impl Oreyard {
         servers.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(servers)
     }
+
+    /// Checks that `name` is a valid server name that isn't taken yet.
+    /// Call it before asking the user anything else, so they don't answer questions for nothing.
+    pub fn check_new_name(&self, name: &str) -> Result<()> {
+        validate_name(name)?;
+        if self.server_dir(name).exists() {
+            return Err(Error::ServerExists {
+                name: name.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Creates a server: its folder, the downloaded jar, `eula.txt` and `oreyard.toml`.
+    ///
+    /// Only call this after the user has accepted Mojang's EULA: it writes `eula=true`.
+    /// If anything fails, the half-made folder is removed again.
+    pub fn create_server(
+        &self,
+        name: &str,
+        jar: &ServerJar,
+        memory_mb: u32,
+        catalog: &Catalog,
+        on_progress: impl FnMut(u64),
+    ) -> Result<Server> {
+        validate_name(name)?;
+        let servers_dir = self.servers_dir();
+        fs::create_dir_all(&servers_dir).map_err(|source| Error::Write {
+            path: servers_dir,
+            source,
+        })?;
+
+        // `create_dir` (not `_all`) fails if the folder exists, so two `oreyard new` runs at
+        // the same time can't both create the same server.
+        let dir = self.server_dir(name);
+        if let Err(source) = fs::create_dir(&dir) {
+            return Err(if source.kind() == ErrorKind::AlreadyExists {
+                Error::ServerExists {
+                    name: name.to_string(),
+                }
+            } else {
+                Error::Write { path: dir, source }
+            });
+        }
+
+        let config = ServerConfig {
+            kind: jar.kind,
+            version: jar.version.clone(),
+            memory_mb,
+            java: jar.java,
+        };
+        let result = fill_server_dir(&dir, jar, &config, catalog, on_progress);
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&dir);
+        }
+        result?;
+
+        Ok(Server {
+            name: name.to_string(),
+            config,
+            running: false,
+        })
+    }
+}
+
+/// The server jar's file name inside a server folder.
+pub const JAR_FILE: &str = "server.jar";
+
+const EULA_TEXT: &str = "\
+# The user accepted Mojang's EULA (https://aka.ms/MinecraftEULA) in `oreyard new`.
+eula=true
+";
+
+fn fill_server_dir(
+    dir: &Path,
+    jar: &ServerJar,
+    config: &ServerConfig,
+    catalog: &Catalog,
+    on_progress: impl FnMut(u64),
+) -> Result<()> {
+    catalog.download(jar, &dir.join(JAR_FILE), on_progress)?;
+    let eula = dir.join("eula.txt");
+    fs::write(&eula, EULA_TEXT).map_err(|source| Error::Write { path: eula, source })?;
+    // Written last: a folder only counts as a server once it has `oreyard.toml`.
+    config.save(&dir.join(CONFIG_FILE))
+}
+
+/// Server names become folder names and get typed in commands, so keep them simple:
+/// 1 to 32 characters, lowercase letters, digits, `-` and `_`, starting with a letter or digit.
+pub fn validate_name(name: &str) -> Result<()> {
+    let invalid = |reason| {
+        Err(Error::InvalidName {
+            name: name.to_string(),
+            reason,
+        })
+    };
+    if name.is_empty() || name.len() > 32 {
+        return invalid("it must be 1 to 32 characters long");
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+    {
+        return invalid("use only lowercase letters, digits, - and _");
+    }
+    if !name.starts_with(|c: char| c.is_ascii_alphanumeric()) {
+        return invalid("it must start with a letter or digit");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -143,6 +254,34 @@ mod tests {
             .map(|s| s.name)
             .collect();
         assert_eq!(names, ["creative", "survival"]);
+    }
+
+    #[test]
+    fn server_names() {
+        for good in ["survival", "smp-2026", "a", "my_world"] {
+            assert!(validate_name(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "Survival",
+            "my world",
+            "../etc",
+            "-x",
+            "a/b",
+            &"x".repeat(33),
+        ] {
+            assert!(validate_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn taken_names_are_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        assert!(oreyard.check_new_name("survival").is_ok());
+        add_server(&oreyard, "survival", &paper_config());
+        let error = oreyard.check_new_name("survival").unwrap_err();
+        assert!(matches!(error, Error::ServerExists { .. }), "{error}");
     }
 
     #[test]
