@@ -72,11 +72,12 @@ impl Oreyard {
                 path: dir.clone(),
                 source,
             })?;
+            let name = entry.file_name().to_string_lossy().into_owned();
             let config_path = entry.path().join(CONFIG_FILE);
-            if !config_path.is_file() {
+            // Hidden folders are Oreyard's own work in progress, e.g. `.deleting-<name>`.
+            if name.starts_with('.') || !config_path.is_file() {
                 continue;
             }
-            let name = entry.file_name().to_string_lossy().into_owned();
             servers.push(Server {
                 config: ServerConfig::load(&config_path)?,
                 running: self.running_pid(&name).is_some(),
@@ -168,6 +169,44 @@ impl Oreyard {
             config,
             running: false,
         })
+    }
+}
+
+impl Oreyard {
+    /// Deletes a server: its folder, with the world and everything else in it. Its backups
+    /// are deleted too only if `with_backups` is true. Refused while the server runs.
+    /// Returns how many backups were deleted.
+    pub fn delete_server(&self, name: &str, with_backups: bool) -> Result<usize> {
+        self.server(name)?;
+        let dir = self.server_dir(name);
+        let _lock = run::Lock::claim(&dir, name)?;
+
+        // Renaming is a single step, so the server vanishes from `list` and `run` at once.
+        // Removing a big folder takes a while; if it is interrupted, only a hidden
+        // `.deleting-<name>` folder is left, which nothing mistakes for a server.
+        let deleting = self.servers_dir().join(format!(".deleting-{name}"));
+        let _ = fs::remove_dir_all(&deleting);
+        fs::rename(&dir, &deleting).map_err(|source| Error::Write {
+            path: dir.clone(),
+            source,
+        })?;
+        fs::remove_dir_all(&deleting).map_err(|source| Error::Write {
+            path: deleting,
+            source,
+        })?;
+
+        if !with_backups {
+            return Ok(0);
+        }
+        let backups = self.backups(name)?.len();
+        let backups_dir = self.backups_dir(name);
+        match fs::remove_dir_all(&backups_dir) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::Write {
+                path: backups_dir,
+                source: e,
+            }),
+            _ => Ok(backups),
+        }
     }
 }
 
@@ -308,6 +347,49 @@ mod tests {
         add_server(&oreyard, "survival", &paper_config());
         let error = oreyard.check_new_name("survival").unwrap_err();
         assert!(matches!(error, Error::ServerExists { .. }), "{error}");
+    }
+
+    #[test]
+    fn delete_keeps_backups_unless_asked() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        for name in ["keep", "gone"] {
+            add_server(&oreyard, name, &paper_config());
+            fs::create_dir_all(oreyard.server_dir(name).join("world")).unwrap();
+            oreyard.backup(name).unwrap();
+        }
+
+        assert_eq!(oreyard.delete_server("keep", false).unwrap(), 0);
+        assert!(!oreyard.server_dir("keep").exists());
+        assert_eq!(oreyard.backups("keep").unwrap().len(), 1);
+
+        assert_eq!(oreyard.delete_server("gone", true).unwrap(), 1);
+        assert!(!oreyard.backups_dir("gone").exists());
+
+        assert!(oreyard.list_servers().unwrap().is_empty());
+        let missing = oreyard.delete_server("gone", true).unwrap_err();
+        assert!(matches!(missing, Error::NoSuchServer { .. }), "{missing}");
+    }
+
+    #[test]
+    fn delete_refused_while_running() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        add_server(&oreyard, "busy", &paper_config());
+        let lock = oreyard.server_dir("busy").join(LOCK_FILE);
+        fs::write(&lock, format!("{}\n", std::process::id())).unwrap();
+
+        let error = oreyard.delete_server("busy", false).unwrap_err();
+        assert!(matches!(error, Error::AlreadyRunning { .. }), "{error}");
+        assert!(oreyard.server_dir("busy").join(CONFIG_FILE).exists());
+    }
+
+    #[test]
+    fn half_deleted_folders_are_not_servers() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        add_server(&oreyard, ".deleting-old", &paper_config());
+        assert!(oreyard.list_servers().unwrap().is_empty());
     }
 
     #[test]

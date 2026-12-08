@@ -71,6 +71,20 @@ enum Command {
         #[arg(long, short)]
         yes: bool,
     },
+
+    /// Delete a server and its world. Its backups are kept unless you say otherwise
+    Delete {
+        /// The server's name
+        name: String,
+
+        /// Delete the server's backups too
+        #[arg(long)]
+        with_backups: bool,
+
+        /// Don't ask; backups are kept unless --with-backups is given
+        #[arg(long, short)]
+        yes: bool,
+    },
 }
 
 /// The `--type` values. Kept here so the core doesn't depend on clap.
@@ -110,6 +124,11 @@ fn main() -> ExitCode {
         Command::Run { name } => run(&name),
         Command::Backup { name } => backup(&name),
         Command::Restore { name, backup, yes } => restore(&name, backup.as_deref(), yes),
+        Command::Delete {
+            name,
+            with_backups,
+            yes,
+        } => delete(&name, with_backups, yes),
     };
 
     // Every command returns a `Result`. Errors end up here, once, as a message and exit code 1.
@@ -333,6 +352,53 @@ fn restore(name: &str, wanted: Option<&str>, yes: bool) -> Result<()> {
         println!("Saved the world it replaced as {}.", safety.file_name);
     }
     println!("Restored \"{name}\" from {}.", restored.backup.file_name);
+    Ok(())
+}
+
+fn delete(name: &str, with_backups: bool, yes: bool) -> Result<()> {
+    let oreyard = Oreyard::from_env()?;
+    let server = oreyard.server(name)?;
+    if let Some(pid) = oreyard.running_pid(name) {
+        bail!("\"{name}\" is running or busy (process {pid}); stop it first");
+    }
+    let backup_count = oreyard.backups(name)?.len();
+
+    let mut with_backups = with_backups;
+    if !yes {
+        if !io::stdin().is_terminal() {
+            bail!("no terminal to ask for confirmation in: pass --yes to delete without asking");
+        }
+        let confirmed = Confirm::new()
+            .with_prompt(format!(
+                "Delete \"{name}\" ({} {}) and its world for good?",
+                server.config.kind, server.config.version
+            ))
+            .default(false)
+            .interact()
+            .map_err(prompt_error)?;
+        if !confirmed {
+            bail!("nothing was deleted");
+        }
+        if backup_count > 0 && !with_backups {
+            with_backups = Confirm::new()
+                .with_prompt(format!("Also delete its {backup_count} backup(s)?"))
+                .default(false)
+                .interact()
+                .map_err(prompt_error)?;
+        }
+    }
+
+    let deleted = with_spinner(&format!("Deleting \"{name}\""), || {
+        oreyard.delete_server(name, with_backups)
+    })?;
+    if with_backups {
+        println!("Deleted \"{name}\" and its {deleted} backup(s).");
+    } else if backup_count > 0 {
+        println!("Deleted \"{name}\". Its {backup_count} backup(s) are kept in:");
+        println!("  {}", oreyard.backups_dir(name).display());
+    } else {
+        println!("Deleted \"{name}\".");
+    }
     Ok(())
 }
 
