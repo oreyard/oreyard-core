@@ -5,11 +5,12 @@
 //!   version's own JSON, which has the server jar (with SHA-1) and the Java major version.
 //! - Paper: <https://fill.papermc.io/v3/>. Its docs require a User-Agent naming the program
 //!   and a contact URL, and say to use only STABLE builds.
+//! - Java: Adoptium's API <https://api.adoptium.net/v3/> for Eclipse Temurin runtimes (JRE).
 
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -20,6 +21,7 @@ use crate::server::ServerKind;
 
 const MOJANG_MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const PAPER_API: &str = "https://fill.papermc.io/v3/projects/paper";
+const ADOPTIUM_API: &str = "https://api.adoptium.net/v3";
 const USER_AGENT: &str = concat!(
     "oreyard/",
     env!("CARGO_PKG_VERSION"),
@@ -37,6 +39,18 @@ pub struct ServerJar {
     pub size: u64,
     /// The Java major version the server needs, e.g. 25.
     pub java: u32,
+}
+
+/// A Java runtime ready to download.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JavaDownload {
+    pub major: u32,
+    /// Temurin's name for the release, e.g. "jdk-25.0.5.1+2".
+    pub release: String,
+    pub url: String,
+    pub checksum: Checksum,
+    /// Size in bytes, used for the progress bar.
+    pub size: u64,
 }
 
 /// The expected hash of a download, as lowercase hex. Mojang publishes SHA-1, Paper SHA-256.
@@ -95,45 +109,72 @@ impl Catalog {
         }
     }
 
-    /// Downloads a jar to `dest`, checking its checksum. Calls `on_progress(bytes_so_far)` as it
-    /// goes. Writes to a `.part` file first, so `dest` only ever holds a complete, checked jar.
+    /// Downloads a server jar to `dest`. See [`Catalog::download_file`].
     pub fn download(
         &self,
         jar: &ServerJar,
         dest: &Path,
         on_progress: impl FnMut(u64),
     ) -> Result<()> {
-        let mut response = self
-            .agent
-            .get(&jar.url)
-            .call()
-            .map_err(|e| http_error(&jar.url, e))?;
+        self.download_file(&jar.url, &jar.checksum, dest, on_progress)
+    }
+
+    /// Downloads `url` to `dest`, checking its checksum. Calls `on_progress(bytes_so_far)` as
+    /// it goes. Writes to `<dest>.part` first, so `dest` only ever holds a complete, checked file.
+    pub fn download_file(
+        &self,
+        url: &str,
+        checksum: &Checksum,
+        dest: &Path,
+        on_progress: impl FnMut(u64),
+    ) -> Result<()> {
+        let mut response = self.agent.get(url).call().map_err(|e| http_error(url, e))?;
         let mut body = response.body_mut().as_reader();
 
-        let part = dest.with_extension("part");
+        let mut part = dest.as_os_str().to_owned();
+        part.push(".part");
+        let part = PathBuf::from(part);
         let mut file = File::create(&part).map_err(|source| Error::Write {
             path: part.clone(),
             source,
         })?;
 
-        let result = copy_verified(
-            &mut body,
-            &mut file,
-            &jar.checksum,
-            on_progress,
-            &jar.url,
-            &part,
-        )
-        .and_then(|()| {
-            fs::rename(&part, dest).map_err(|source| Error::Write {
-                path: dest.to_path_buf(),
-                source,
-            })
-        });
+        let result = copy_verified(&mut body, &mut file, checksum, on_progress, url, &part)
+            .and_then(|()| {
+                fs::rename(&part, dest).map_err(|source| Error::Write {
+                    path: dest.to_path_buf(),
+                    source,
+                })
+            });
         if result.is_err() {
             let _ = fs::remove_file(&part);
         }
         result
+    }
+
+    /// Finds Eclipse Temurin's Java runtime (JRE) of one major version for this computer.
+    pub fn find_java(&self, major: u32) -> Result<JavaDownload> {
+        let arch = match std::env::consts::ARCH {
+            "x86_64" => "x64",
+            "aarch64" => "aarch64",
+            other => return Err(Error::UnsupportedPlatform(other.to_string())),
+        };
+        let url = format!(
+            "{ADOPTIUM_API}/assets/latest/{major}/hotspot?architecture={arch}&image_type=jre&os=linux&vendor=eclipse"
+        );
+        let assets: Vec<AdoptiumAsset> = self.get_json(&url)?;
+        let asset = assets
+            .into_iter()
+            .next()
+            .ok_or(Error::NoJavaDownload { major })?;
+        let package = asset.binary.package;
+        Ok(JavaDownload {
+            major,
+            release: asset.release_name,
+            url: package.link,
+            checksum: Checksum::Sha256(package.checksum),
+            size: package.size,
+        })
     }
 
     fn vanilla_jar(&self, version: &str) -> Result<ServerJar> {
@@ -399,6 +440,25 @@ struct PaperChecksums {
     sha256: String,
 }
 
+#[derive(Deserialize)]
+struct AdoptiumAsset {
+    release_name: String,
+    binary: AdoptiumBinary,
+}
+
+#[derive(Deserialize)]
+struct AdoptiumBinary {
+    package: AdoptiumPackage,
+}
+
+#[derive(Deserialize)]
+struct AdoptiumPackage {
+    link: String,
+    /// SHA-256, as hex.
+    checksum: String,
+    size: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,5 +543,8 @@ mod tests {
         }
         let missing = catalog.find_jar(ServerKind::Paper, "9.9.9").unwrap_err();
         assert!(matches!(missing, Error::UnknownVersion { .. }), "{missing}");
+
+        let java = catalog.find_java(21).unwrap();
+        assert!(java.url.ends_with(".tar.gz"), "{java:?}");
     }
 }

@@ -8,7 +8,7 @@ use anyhow::{Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use dialoguer::{Confirm, Input, Select};
 use indicatif::{ProgressBar, ProgressStyle};
-use oreyard_core::{Catalog, Oreyard, Server, ServerKind};
+use oreyard_core::{Catalog, Java, JavaSource, Oreyard, Server, ServerKind, java_to_install};
 
 /// Create, run and manage Minecraft servers.
 #[derive(Parser)]
@@ -161,12 +161,7 @@ fn new(
         bail!("Mojang's EULA was not accepted, so no server was created");
     }
 
-    let bar = ProgressBar::new(jar.size);
-    bar.set_style(
-        ProgressStyle::with_template("Downloading {msg} [{bar:30}] {bytes}/{total_bytes} ({eta})")?
-            .progress_chars("=> "),
-    );
-    bar.set_message(format!("{kind} {version}"));
+    let bar = download_bar(jar.size, &format!("{kind} {version}"))?;
     let server = oreyard.create_server(name, &jar, memory_mb, &catalog, |bytes| {
         bar.set_position(bytes)
     });
@@ -182,7 +177,53 @@ fn new(
         server.config.java
     );
     println!("Folder: {}", oreyard.server_dir(name).display());
+
+    // The server is there either way; a Java problem gets reported, and `run` retries it.
+    let needed = server.config.java;
+    let java = ensure_java(&oreyard, &catalog, needed).map_err(|error| {
+        anyhow!("the server was created, but getting Java {needed} failed: {error}")
+    })?;
+    let from = match java.source {
+        JavaSource::System => "already on this computer",
+        JavaSource::Oreyard => "installed by Oreyard",
+    };
+    println!("Java {}: {} ({from})", java.major, java.path.display());
     Ok(())
+}
+
+/// Finds a Java that can run a server needing Java `needed`, downloading Temurin if none is
+/// on this computer.
+fn ensure_java(oreyard: &Oreyard, catalog: &Catalog, needed: u32) -> Result<Java> {
+    if let Some(java) = with_spinner(&format!("Looking for Java {needed}"), || {
+        Ok(oreyard.find_java(needed))
+    })? {
+        return Ok(java);
+    }
+
+    let major = java_to_install(needed);
+    let download = with_spinner(&format!("Finding Java {major} (Eclipse Temurin)"), || {
+        catalog.find_java(major)
+    })?;
+    let bar = download_bar(download.size, &format!("Java {major}"))?;
+    let java = oreyard.install_java(&download, catalog, |bytes| {
+        bar.set_position(bytes);
+        if bytes == download.size {
+            bar.set_message(format!("Java {major}, unpacking"));
+        }
+    });
+    bar.finish_and_clear();
+    Ok(java?)
+}
+
+/// A progress bar for a download of `size` bytes.
+fn download_bar(size: u64, label: &str) -> Result<ProgressBar> {
+    let bar = ProgressBar::new(size);
+    bar.set_style(
+        ProgressStyle::with_template("Downloading {msg} [{bar:30}] {bytes}/{total_bytes} ({eta})")?
+            .progress_chars("=> "),
+    );
+    bar.set_message(label.to_string());
+    Ok(bar)
 }
 
 fn ask_kind() -> Result<ServerKind> {

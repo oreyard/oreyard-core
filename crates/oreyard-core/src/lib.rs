@@ -3,14 +3,16 @@
 
 mod catalog;
 mod error;
+mod java;
 mod server;
 
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-pub use catalog::{Catalog, Checksum, ServerJar};
+pub use catalog::{Catalog, Checksum, JavaDownload, ServerJar};
 pub use error::{Error, Result};
+pub use java::{Java, JavaSource, java_to_install};
 pub use server::{CONFIG_FILE, Server, ServerConfig, ServerKind};
 
 /// Oreyard's data folder, normally `~/.local/share/oreyard/`, and everything kept in it.

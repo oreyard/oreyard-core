@@ -61,6 +61,21 @@ pub enum Error {
 
     #[error("a server called \"{name}\" already exists")]
     ServerExists { name: String },
+
+    #[error("Eclipse Temurin has no Java {major} download for this computer")]
+    NoJavaDownload { major: u32 },
+
+    #[error("Oreyard can't download Java for this processor ({0}) yet")]
+    UnsupportedPlatform(String),
+
+    #[error("{} was installed but does not run", path.display())]
+    JavaDoesNotRun { path: PathBuf },
+
+    #[error("could not unpack {}: {source}", path.display())]
+    Unpack {
+        path: PathBuf,
+        source: std::io::Error,
+    },
 }
 
 /// Shorthand: `Result<T>` in the core means `Result<T, Error>`.
