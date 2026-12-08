@@ -257,17 +257,23 @@ fn run(name: &str) -> Result<()> {
     let process = oreyard.start_server(&server, &java)?;
 
     // Ctrl+C, closing the terminal and `kill` all land here, on a thread `ctrlc` runs for us.
-    // The first one types `stop`, which saves the world; later ones only explain the wait.
+    // Each one types `stop`, which saves the world. Every press sends it again, because a
+    // `stop` can get lost: Paper 26.3 fails on one that arrives while it is still starting up.
+    // An extra `stop` while the server is already shutting down does nothing.
     let console = process.console();
     let server_name = name.to_string();
-    let mut stopping = false;
+    let mut presses = 0;
     ctrlc::set_handler(move || {
-        if stopping {
-            eprintln!("Still stopping \"{server_name}\"; wait for the world to finish saving.");
-        } else {
-            stopping = true;
+        presses += 1;
+        if presses == 1 {
             eprintln!("\nStopping \"{server_name}\" and saving the world...");
-            let _ = console.send("stop");
+        } else {
+            eprintln!(
+                "Sent `stop` again to \"{server_name}\"; wait for the world to finish saving."
+            );
+        }
+        if console.send("stop").is_err() {
+            eprintln!("The server is no longer reading commands; it is already shutting down.");
         }
     })?;
 
