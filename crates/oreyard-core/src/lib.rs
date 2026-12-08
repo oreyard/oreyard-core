@@ -5,6 +5,7 @@ mod backup;
 mod catalog;
 mod error;
 mod java;
+mod network;
 mod properties;
 mod run;
 mod server;
@@ -17,11 +18,14 @@ pub use backup::{Backup, Restored};
 pub use catalog::{Catalog, Checksum, JavaDownload, ServerJar};
 pub use error::{Error, Result};
 pub use java::{Java, JavaSource, java_to_install};
+pub use network::{DEFAULT_PORT, local_address, with_port};
 pub use properties::PROPERTIES_FILE;
 pub use run::{Console, LOCK_FILE, ServerEvent, ServerProcess, ServerState};
 pub use server::{CONFIG_FILE, Server, ServerConfig, ServerKind};
 
 /// Oreyard's data folder, normally `~/.local/share/oreyard/`, and everything kept in it.
+/// Cheap to clone: it only holds the folder's path, so each thread can have its own.
+#[derive(Debug, Clone)]
 pub struct Oreyard {
     root: PathBuf,
 }
