@@ -224,11 +224,7 @@ fn world_dirs(server_dir: &Path) -> Result<Vec<String>> {
 }
 
 fn level_name(server_dir: &Path) -> String {
-    let properties = fs::read_to_string(server_dir.join("server.properties")).unwrap_or_default();
-    properties
-        .lines()
-        .find_map(|line| line.strip_prefix("level-name="))
-        .map(|value| value.trim().to_string())
+    crate::properties::read_property(server_dir, "level-name")
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| String::from("world"))
 }

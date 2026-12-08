@@ -5,6 +5,7 @@ mod backup;
 mod catalog;
 mod error;
 mod java;
+mod properties;
 mod run;
 mod server;
 
@@ -16,6 +17,7 @@ pub use backup::{Backup, Restored};
 pub use catalog::{Catalog, Checksum, JavaDownload, ServerJar};
 pub use error::{Error, Result};
 pub use java::{Java, JavaSource, java_to_install};
+pub use properties::PROPERTIES_FILE;
 pub use run::{Console, LOCK_FILE, ServerProcess};
 pub use server::{CONFIG_FILE, Server, ServerConfig, ServerKind};
 
@@ -120,7 +122,8 @@ impl Oreyard {
         Ok(())
     }
 
-    /// Creates a server: its folder, the downloaded jar, `eula.txt` and `oreyard.toml`.
+    /// Creates a server: its folder, the downloaded jar, `eula.txt`, `oreyard.toml`, and for
+    /// offline mode a starting `server.properties`.
     ///
     /// Only call this after the user has accepted Mojang's EULA: it writes `eula=true`.
     /// If anything fails, the half-made folder is removed again.
@@ -128,7 +131,7 @@ impl Oreyard {
         &self,
         name: &str,
         jar: &ServerJar,
-        memory_mb: u32,
+        options: &NewServerOptions,
         catalog: &Catalog,
         on_progress: impl FnMut(u64),
     ) -> Result<Server> {
@@ -155,10 +158,10 @@ impl Oreyard {
         let config = ServerConfig {
             kind: jar.kind,
             version: jar.version.clone(),
-            memory_mb,
+            memory_mb: options.memory_mb,
             java: jar.java,
         };
-        let result = fill_server_dir(&dir, jar, &config, catalog, on_progress);
+        let result = fill_server_dir(&dir, jar, &config, options.offline, catalog, on_progress);
         if result.is_err() {
             let _ = fs::remove_dir_all(&dir);
         }
@@ -210,6 +213,16 @@ impl Oreyard {
     }
 }
 
+/// Choices for a new server, besides its type and version.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewServerOptions {
+    /// How much RAM the server may use, in megabytes.
+    pub memory_mb: u32,
+    /// Let players without a bought Minecraft account join ("offline mode"). The whitelist
+    /// is switched on with it, because offline mode can't check anyone's name.
+    pub offline: bool,
+}
+
 /// The server jar's file name inside a server folder.
 pub const JAR_FILE: &str = "server.jar";
 
@@ -222,12 +235,16 @@ fn fill_server_dir(
     dir: &Path,
     jar: &ServerJar,
     config: &ServerConfig,
+    offline: bool,
     catalog: &Catalog,
     on_progress: impl FnMut(u64),
 ) -> Result<()> {
     catalog.download(jar, &dir.join(JAR_FILE), on_progress)?;
     let eula = dir.join("eula.txt");
     fs::write(&eula, EULA_TEXT).map_err(|source| Error::Write { path: eula, source })?;
+    if offline {
+        properties::write_offline_properties(dir)?;
+    }
     // Written last: a folder only counts as a server once it has `oreyard.toml`.
     config.save(&dir.join(CONFIG_FILE))
 }

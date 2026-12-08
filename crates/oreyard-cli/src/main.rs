@@ -9,7 +9,9 @@ use anyhow::{Result, anyhow, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use dialoguer::{Confirm, Input, Select};
 use indicatif::{ProgressBar, ProgressStyle};
-use oreyard_core::{Catalog, Java, JavaSource, Oreyard, Server, ServerKind, java_to_install};
+use oreyard_core::{
+    Catalog, Java, JavaSource, NewServerOptions, Oreyard, Server, ServerKind, java_to_install,
+};
 
 /// Create, run and manage Minecraft servers.
 #[derive(Parser)]
@@ -45,6 +47,11 @@ enum Command {
         /// Accept Mojang's EULA (https://aka.ms/MinecraftEULA) without being asked
         #[arg(long)]
         accept_eula: bool,
+
+        /// Offline mode: players without a bought Minecraft account can join. Turns the
+        /// whitelist on, because nobody's name is checked
+        #[arg(long)]
+        offline: bool,
     },
 
     /// Run a server with its live console. Type server commands; Ctrl+C stops it safely
@@ -114,11 +121,15 @@ fn main() -> ExitCode {
             version,
             memory,
             accept_eula,
+            offline,
         } => new(
             &name,
             kind.map(ServerKind::from),
             version,
-            memory,
+            NewServerOptions {
+                memory_mb: memory,
+                offline,
+            },
             accept_eula,
         ),
         Command::Run { name } => run(&name),
@@ -158,7 +169,7 @@ fn new(
     name: &str,
     kind: Option<ServerKind>,
     version: Option<String>,
-    memory_mb: u32,
+    mut options: NewServerOptions,
     accept_eula: bool,
 ) -> Result<()> {
     let oreyard = Oreyard::from_env()?;
@@ -205,12 +216,17 @@ fn new(
         catalog.find_jar(kind, &version)
     })?;
 
+    // Without --offline, ask in a terminal; in a script, no means no.
+    if !options.offline && interactive {
+        options.offline = ask_offline()?;
+    }
+
     if !accept_eula && !ask_eula()? {
         bail!("Mojang's EULA was not accepted, so no server was created");
     }
 
     let bar = download_bar(jar.size, &format!("{kind} {version}"))?;
-    let server = oreyard.create_server(name, &jar, memory_mb, &catalog, |bytes| {
+    let server = oreyard.create_server(name, &jar, &options, &catalog, |bytes| {
         bar.set_position(bytes)
     });
     bar.finish_and_clear();
@@ -225,6 +241,12 @@ fn new(
         server.config.java
     );
     println!("Folder: {}", oreyard.server_dir(name).display());
+    if options.offline {
+        println!(
+            "Offline mode is on, with the whitelist. Once it runs, let each player in by typing \
+             `whitelist add <their name>` in its console."
+        );
+    }
 
     // The server is there either way; a Java problem gets reported, and `run` retries it.
     let needed = server.config.java;
@@ -253,6 +275,7 @@ fn run(name: &str) -> Result<()> {
         "Starting \"{name}\": {} {} with Java {}, {} MB of memory.",
         server.config.kind, server.config.version, java.major, server.config.memory_mb
     );
+    warn_if_offline(&oreyard, name);
     println!("Type server commands here (e.g. `list`, `say hi`). Ctrl+C stops the server safely.");
     let process = oreyard.start_server(&server, &java)?;
 
@@ -475,6 +498,32 @@ fn ask_version(latest: &str) -> Result<String> {
         .default(latest.to_string())
         .interact_text()
         .map_err(prompt_error)
+}
+
+fn ask_offline() -> Result<bool> {
+    Confirm::new()
+        .with_prompt(
+            "Let players without a bought Minecraft account join (offline mode, with a whitelist)?",
+        )
+        .default(false)
+        .interact()
+        .map_err(prompt_error)
+}
+
+/// In offline mode, the server can't check anyone's name, so say what protects it.
+fn warn_if_offline(oreyard: &Oreyard, name: &str) {
+    if oreyard.server_property(name, "online-mode").as_deref() != Some("false") {
+        return;
+    }
+    println!("Offline mode: players don't need a bought account, but anyone can use any name.");
+    if oreyard.server_property(name, "white-list").as_deref() == Some("true") {
+        println!("Only whitelisted players can join. Add one with `whitelist add <name>`.");
+    } else {
+        println!(
+            "WARNING: the whitelist is off, so anyone who can reach this server can join, even \
+             under your name. Turn it on by typing `whitelist on`, then `whitelist add <name>`."
+        );
+    }
 }
 
 fn ask_eula() -> Result<bool> {
