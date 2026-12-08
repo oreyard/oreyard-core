@@ -80,6 +80,6 @@ impl ServerConfig {
 pub struct Server {
     pub name: String,
     pub config: ServerConfig,
-    /// Always `false` until step 5, when `oreyard run` starts writing the lock file.
+    /// Whether its Java is running right now (see `Oreyard::running_pid`).
     pub running: bool,
 }

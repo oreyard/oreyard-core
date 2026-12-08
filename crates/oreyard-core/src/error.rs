@@ -68,6 +68,24 @@ pub enum Error {
     #[error("Oreyard can't download Java for this processor ({0}) yet")]
     UnsupportedPlatform(String),
 
+    #[error("there is no server called \"{name}\" (see `oreyard list`)")]
+    NoSuchServer { name: String },
+
+    #[error("\"{name}\" is already running (process {pid}), probably in another terminal")]
+    AlreadyRunning { name: String, pid: u32 },
+
+    #[error("could not start {}: {source}", path.display())]
+    Start {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+
+    #[error("lost track of the server process: {0}")]
+    Process(std::io::Error),
+
+    #[error("the server is no longer reading commands")]
+    ConsoleClosed,
+
     #[error("{} was installed but does not run", path.display())]
     JavaDoesNotRun { path: PathBuf },
 

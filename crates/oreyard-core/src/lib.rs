@@ -4,6 +4,7 @@
 mod catalog;
 mod error;
 mod java;
+mod run;
 mod server;
 
 use std::fs;
@@ -13,6 +14,7 @@ use std::path::{Path, PathBuf};
 pub use catalog::{Catalog, Checksum, JavaDownload, ServerJar};
 pub use error::{Error, Result};
 pub use java::{Java, JavaSource, java_to_install};
+pub use run::{Console, LOCK_FILE, ServerProcess};
 pub use server::{CONFIG_FILE, Server, ServerConfig, ServerKind};
 
 /// Oreyard's data folder, normally `~/.local/share/oreyard/`, and everything kept in it.
@@ -72,15 +74,35 @@ impl Oreyard {
             if !config_path.is_file() {
                 continue;
             }
+            let name = entry.file_name().to_string_lossy().into_owned();
             servers.push(Server {
-                name: entry.file_name().to_string_lossy().into_owned(),
                 config: ServerConfig::load(&config_path)?,
-                running: false,
+                running: self.running_pid(&name).is_some(),
+                name,
             });
         }
 
         servers.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(servers)
+    }
+
+    /// One server, by name.
+    pub fn server(&self, name: &str) -> Result<Server> {
+        // Checking the name first also stops names like "../x" from reaching outside `servers/`.
+        validate_name(name).map_err(|_| Error::NoSuchServer {
+            name: name.to_string(),
+        })?;
+        let config_path = self.server_dir(name).join(CONFIG_FILE);
+        if !config_path.is_file() {
+            return Err(Error::NoSuchServer {
+                name: name.to_string(),
+            });
+        }
+        Ok(Server {
+            name: name.to_string(),
+            config: ServerConfig::load(&config_path)?,
+            running: self.running_pid(name).is_some(),
+        })
     }
 
     /// Checks that `name` is a valid server name that isn't taken yet.
