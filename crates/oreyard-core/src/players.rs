@@ -34,6 +34,8 @@ pub enum PlayerEvent {
         player: String,
         text: String,
     },
+    /// Someone tried to join but isn't on the friends list (the whitelist).
+    NotOnList(String),
 }
 
 /// Reads a line of server output, e.g. `[18:30:02 INFO]: Riya joined the game`.
@@ -66,6 +68,18 @@ pub fn player_event(line: &str) -> Option<PlayerEvent> {
     }
     if let Some(player) = message.strip_suffix(" left the game") {
         return valid_player_name(player).then(|| PlayerEvent::Left(player.to_string()));
+    }
+    // "Zoe (/192.168.1.9:51234) lost connection: You are not whitelisted on this server!"
+    // (older versions write "white-listed").
+    if let Some(rest) = message
+        .strip_suffix(" lost connection: You are not whitelisted on this server!")
+        .or_else(|| {
+            message.strip_suffix(" lost connection: You are not white-listed on this server!")
+        })
+    {
+        let (player, address) = rest.split_once(' ')?;
+        return (valid_player_name(player) && address.starts_with("(/") && address.ends_with(')'))
+            .then(|| PlayerEvent::NotOnList(player.to_string()));
     }
     None
 }
@@ -355,6 +369,27 @@ mod tests {
     }
 
     #[test]
+    fn reads_someone_not_on_the_list() {
+        // Paper 26.3, and older Vanilla.
+        for line in [
+            "[22:17:16 INFO]: Zoe_Stranger (/127.0.0.1:36722) lost connection: You are not whitelisted on this server!",
+            "[22:17:16] [Server thread/INFO]: Zoe (/192.168.1.9:51234) lost connection: You are not white-listed on this server!",
+        ] {
+            assert!(
+                matches!(player_event(line), Some(PlayerEvent::NotOnList(_))),
+                "{line}"
+            );
+        }
+        // The "Disconnecting …" line just before it isn't counted twice.
+        assert_eq!(
+            player_event(
+                "[22:17:16 INFO]: Disconnecting Zoe (/127.0.0.1:36722): You are not whitelisted on this server!"
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn reads_minecraft_26_announcements() {
         // Real lines from a Paper 26.3 server.
         assert_eq!(
@@ -424,6 +459,13 @@ mod tests {
         ));
         // `say` from the console isn't a player.
         assert_eq!(player_event("[18:41:00 INFO]: [Server] hello"), None);
+        // Chat can't pass for a blocked join either: it's still Aman talking.
+        assert!(matches!(
+            player_event(
+                "[18:41:00 INFO]: <Aman> Kabir (/1.2.3.4:5) lost connection: You are not whitelisted on this server!"
+            ),
+            Some(PlayerEvent::Chat { .. })
+        ));
         assert_eq!(
             player_event("[18:41:00 INFO]: Two words joined the game"),
             None

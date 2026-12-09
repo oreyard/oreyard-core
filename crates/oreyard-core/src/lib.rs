@@ -15,14 +15,17 @@ mod properties;
 mod run;
 mod server;
 mod system;
+mod usage;
 mod world;
 
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-pub use activity::{Activity, FeedItem, FeedKind, PlayerRecord, Timestamp};
-pub use backup::{Backup, BackupKind, Restored, STOP_BACKUPS_KEPT};
+pub use activity::{Activity, FeedItem, FeedKind, PlayerRecord, Run, Timestamp};
+pub use backup::{
+    AfterStop, Backup, BackupKind, BackupRules, KeepFor, Restored, STOP_BACKUPS_ALWAYS_KEPT,
+};
 pub use catalog::{Catalog, Checksum, JavaDownload, ServerJar};
 pub use error::{Error, Result};
 pub use icon::ICON_FILE;
@@ -37,6 +40,7 @@ pub use properties::PROPERTIES_FILE;
 pub use run::{Console, LOCK_FILE, ServerEvent, ServerProcess, ServerState};
 pub use server::{CONFIG_FILE, Server, ServerConfig, ServerKind};
 pub use system::{MIN_MEMORY_MB, free_memory_mb, max_server_memory_mb, total_memory_mb};
+pub use usage::{Monitor, PcUsage, ProcessUsage};
 pub use world::WorldFacts;
 
 /// Oreyard's data folder, normally `~/.local/share/oreyard/`, and everything kept in it.
@@ -181,6 +185,7 @@ impl Oreyard {
             memory_mb: options.memory_mb,
             java: jar.java,
             title: None,
+            backups: Default::default(),
         };
         let result = fill_server_dir(&dir, jar, &config, options.offline, catalog, on_progress);
         if result.is_err() {
@@ -354,6 +359,7 @@ impl Oreyard {
             memory_mb: 1024,
             java: 17,
             title: None,
+            backups: Default::default(),
         }
         .save(&dir.join(CONFIG_FILE))?;
         Ok(dir)
@@ -371,6 +377,7 @@ mod tests {
             memory_mb: 2048,
             java: 21,
             title: None,
+            backups: Default::default(),
         }
     }
 

@@ -26,6 +26,8 @@ pub struct WorldFacts {
     pub created: Option<Timestamp>,
     /// The day in the game, counting from 1 (the world's first day).
     pub day: Option<i64>,
+    /// How much room the world takes on disk, in bytes, the Nether and the End included.
+    pub size_bytes: Option<u64>,
 }
 
 impl Oreyard {
@@ -34,12 +36,41 @@ impl Oreyard {
             .server_property(name, "level-name")
             .filter(|level| !level.is_empty())
             .unwrap_or_else(|| "world".to_string());
-        let world = self.server_dir(name).join(level);
+        let dir = self.server_dir(name);
+        let world = dir.join(&level);
+        // Paper keeps the Nether and the End in folders of their own, next to the world.
+        let size_bytes = folder_size(&world).map(|size| {
+            size + ["_nether", "_the_end"]
+                .iter()
+                .filter_map(|end| folder_size(&dir.join(format!("{level}{end}"))))
+                .sum::<u64>()
+        });
         WorldFacts {
             created: created(&world),
             day: game_day(&world.join("level.dat")),
+            size_bytes,
         }
     }
+}
+
+/// The size of everything in a folder, in bytes, or `None` if there's no such folder.
+/// Links are not followed, so nothing outside is counted (or counted twice).
+fn folder_size(path: &Path) -> Option<u64> {
+    let mut size = 0;
+    let mut folders = vec![fs::read_dir(path).ok()?];
+    while let Some(entries) = folders.pop() {
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                folders.extend(fs::read_dir(entry.path()).ok());
+            } else if kind.is_file() {
+                size += entry.metadata().map_or(0, |meta| meta.len());
+            }
+        }
+    }
+    Some(size)
 }
 
 /// When a folder was made, if the system keeps that (Windows and most Linux systems do).
@@ -256,6 +287,21 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn the_size_counts_paper_s_nether_and_end_folders() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        oreyard.create_test_server("smp").unwrap();
+        let dir = oreyard.server_dir("smp");
+        assert_eq!(oreyard.world_facts("smp").size_bytes, None);
+        fs::create_dir_all(dir.join("world/region")).unwrap();
+        fs::write(dir.join("world/level.dat"), [0; 100]).unwrap();
+        fs::write(dir.join("world/region/r.0.0.mca"), [0; 4000]).unwrap();
+        fs::create_dir_all(dir.join("world_nether")).unwrap();
+        fs::write(dir.join("world_nether/level.dat"), [0; 20]).unwrap();
+        assert_eq!(oreyard.world_facts("smp").size_bytes, Some(4120));
     }
 
     #[test]

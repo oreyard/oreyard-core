@@ -10,8 +10,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use dialoguer::{Confirm, Input, Select};
 use indicatif::{ProgressBar, ProgressStyle};
 use oreyard_core::{
-    BackupKind, Catalog, Java, JavaSource, NewServerOptions, Oreyard, STOP_BACKUPS_KEPT, Server,
-    ServerEvent, ServerKind, ServerState, java_to_install,
+    BackupKind, Catalog, Java, JavaSource, NewServerOptions, Oreyard, PlayerEvent, Server,
+    ServerEvent, ServerKind, ServerState, java_to_install, player_event,
 };
 
 /// Prints a line, like `println!`, but never crashes when nobody reads the output any more.
@@ -345,26 +345,35 @@ fn run(name: &str) -> Result<()> {
 
     // The main thread prints what the server says until it has ended.
     let mut end = ServerState::Crashed { code: None };
+    // Whether anyone joined: the backup after stopping is only made then (by default).
+    let mut someone_played = false;
     for event in process.events() {
         match event {
-            ServerEvent::Line(line) => out!("{line}"),
+            ServerEvent::Line(line) => {
+                if let Some(PlayerEvent::Joined(_)) = player_event(&line) {
+                    someone_played = true;
+                }
+                out!("{line}")
+            }
             ServerEvent::State(state) => end = state,
         }
     }
     match end {
         ServerState::Stopped => {
             out!("\"{name}\" stopped.");
-            // A backup every time the server stops, so a world can always go back to how it
-            // was at the end of any session. Only the newest of these are kept.
+            // A backup when the server stops (if its rules want one), so a world can always go
+            // back to how it was at the end of a session. Older ones are thinned out.
             let backup = with_spinner(&format!("Backing up \"{name}\""), || {
-                oreyard.backup_after_stop(name)
+                oreyard.backup_after_stop(name, someone_played)
             });
             match backup {
-                Ok(backup) => out!(
-                    "Backed up: {} ({}). The newest {STOP_BACKUPS_KEPT} of these are kept.",
+                Ok(Some(backup)) => out!(
+                    "Backed up: {} ({}).",
                     backup.file_name,
                     human_size(backup.size)
                 ),
+                Ok(None) if !someone_played => out!("Not backed up: nobody played."),
+                Ok(None) => {}
                 // The world itself is fine; only the copy failed. Say so, but don't fail the run.
                 Err(error) => eprintln!("Couldn't back up \"{name}\" after stopping: {error}"),
             }

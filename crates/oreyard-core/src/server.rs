@@ -54,6 +54,9 @@ pub struct ServerConfig {
     /// is made from it. Servers made by the `oreyard` command have none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// When it's backed up by itself, and for how long. Last: it's a table in the file.
+    #[serde(default)]
+    pub backups: crate::backup::BackupRules,
 }
 
 impl ServerConfig {

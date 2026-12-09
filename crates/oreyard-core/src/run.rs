@@ -97,6 +97,7 @@ impl Oreyard {
         let (sender, events) = mpsc::channel();
         let console = Console {
             shared: Arc::new(Shared {
+                pid: child.id(),
                 stdin: Mutex::new(stdin),
                 status: Mutex::new(Status {
                     state: ServerState::Starting,
@@ -174,6 +175,7 @@ pub struct Console {
 }
 
 struct Shared {
+    pid: u32,
     stdin: Mutex<ChildStdin>,
     status: Mutex<Status>,
 }
@@ -212,6 +214,11 @@ impl Status {
 }
 
 impl Console {
+    /// The server's process (its Java).
+    pub fn pid(&self) -> u32 {
+        self.shared.pid
+    }
+
     /// Sends one command, e.g. `"say hello"`.
     pub fn send(&self, command: &str) -> Result<()> {
         let mut stdin = self
@@ -504,6 +511,7 @@ exit 3"#,
             memory_mb: 1024,
             java: 21,
             title: None,
+            backups: Default::default(),
         };
         let dir = oreyard.server_dir(name);
         fs::create_dir_all(&dir).unwrap();

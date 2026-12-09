@@ -5,7 +5,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use chrono::{DateTime, Local, NaiveDateTime};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeDelta};
+use serde::{Deserialize, Serialize};
 
 use crate::Oreyard;
 use crate::error::{Error, Result};
@@ -15,11 +16,55 @@ use crate::run::Lock;
 const ZSTD_LEVEL: i32 = 3;
 /// The temporary folder a backup is unpacked into before it replaces the world.
 const RESTORING_DIR: &str = ".oreyard-restoring";
-/// How many backups made on stopping are kept. Older ones are deleted when a new one is made.
-/// Backups made by hand, and the safety copies made before a restore, are never deleted
-/// automatically.
-pub const STOP_BACKUPS_KEPT: usize = 20;
+/// Backups made on stopping are thinned out by age when a new one is made (see
+/// [`BackupRules`]), but the newest few are always kept, however old: a world left alone for
+/// a month still has its last good copies. Backups made by hand, and the safety copies made
+/// before a restore, are never deleted automatically.
+pub const STOP_BACKUPS_ALWAYS_KEPT: usize = 3;
+/// Every backup made on stopping in this many days is kept; before that, one a day.
+const KEEP_ALL_FOR_DAYS: i64 = 2;
 const EXTENSION: &str = ".tar.zst";
+
+/// When a server is backed up by itself, and for how long. Each server has its own, in the
+/// `[backups]` part of its `oreyard.toml`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackupRules {
+    pub after_stop: AfterStop,
+    pub keep_for: KeepFor,
+}
+
+/// Whether a backup is made when the server stops.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AfterStop {
+    /// Only if someone played during that run: otherwise the world has hardly changed, and
+    /// starting and stopping to try something would fill the list with copies.
+    #[default]
+    IfPlayed,
+    Always,
+    Never,
+}
+
+/// How long backups made on stopping are kept.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeepFor {
+    Week,
+    #[default]
+    TwoWeeks,
+    Month,
+}
+
+impl KeepFor {
+    pub fn days(self) -> i64 {
+        match self {
+            KeepFor::Week => 7,
+            KeepFor::TwoWeeks => 14,
+            KeepFor::Month => 30,
+        }
+    }
+}
 
 /// Why a backup was made. It's part of the file name (`<name>-<date>.stop.tar.zst`); server
 /// names can't contain dots, so the tag can't be confused with the name.
@@ -134,23 +179,38 @@ impl Oreyard {
         self.write_backup(name, &dir, BackupKind::Manual)
     }
 
-    /// The automatic backup made each time the server has stopped. Keeps the newest
-    /// [`STOP_BACKUPS_KEPT`] of these and deletes older ones; other backups are left alone.
-    pub fn backup_after_stop(&self, name: &str) -> Result<Backup> {
-        self.server(name)?;
+    /// The automatic backup when the server has stopped, if its [`BackupRules`] want one:
+    /// `None` if not. `someone_played`: did anyone join during the run that just ended?
+    /// Older backups made on stopping are then thinned out; other backups are left alone.
+    pub fn backup_after_stop(&self, name: &str, someone_played: bool) -> Result<Option<Backup>> {
+        let rules = self.server(name)?.config.backups;
+        match rules.after_stop {
+            AfterStop::Never => return Ok(None),
+            AfterStop::IfPlayed if !someone_played => return Ok(None),
+            AfterStop::IfPlayed | AfterStop::Always => {}
+        }
         let dir = self.server_dir(name);
         let _lock = Lock::claim(&dir, name)?;
         let backup = self.write_backup(name, &dir, BackupKind::AfterStop)?;
-        let old = self
+        let stops: Vec<Backup> = self
             .backups(name)?
             .into_iter()
             .filter(|b| b.kind == BackupKind::AfterStop)
-            .skip(STOP_BACKUPS_KEPT);
-        for old in old {
+            .collect();
+        for old in to_thin_out(&stops, Local::now().naive_local(), rules.keep_for) {
             // A backup that can't be deleted now is retried after the next stop.
             let _ = fs::remove_file(&old.path);
         }
-        Ok(backup)
+        Ok(Some(backup))
+    }
+
+    /// Changes when a server is backed up by itself, and for how long.
+    pub fn set_backup_rules(&self, name: &str, rules: BackupRules) -> Result<()> {
+        let mut server = self.server(name)?;
+        server.config.backups = rules;
+        server
+            .config
+            .save(&self.server_dir(name).join(crate::server::CONFIG_FILE))
     }
 
     /// The newest backup, if there is one.
@@ -370,6 +430,27 @@ fn unpack(archive: &Path, dest: &Path) -> Result<()> {
         .map_err(unpack_error)
 }
 
+/// Which backups made on stopping to delete. `stops` is newest first. Kept: the newest
+/// [`STOP_BACKUPS_ALWAYS_KEPT`], every one from the last [`KEEP_ALL_FOR_DAYS`] days, and the
+/// last one of each day after that, until `keep_for` runs out.
+fn to_thin_out(stops: &[Backup], now: NaiveDateTime, keep_for: KeepFor) -> Vec<&Backup> {
+    let mut days_kept: Vec<NaiveDate> = Vec::new();
+    let mut delete = Vec::new();
+    for (index, backup) in stops.iter().enumerate() {
+        let age = now - backup.created;
+        let day = backup.created.date();
+        let keep = index < STOP_BACKUPS_ALWAYS_KEPT
+            || age < TimeDelta::days(KEEP_ALL_FOR_DAYS)
+            || (age < TimeDelta::days(keep_for.days()) && !days_kept.contains(&day));
+        if keep {
+            days_kept.push(day);
+        } else {
+            delete.push(backup);
+        }
+    }
+    delete
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,6 +468,7 @@ mod tests {
             memory_mb: 1024,
             java: 17,
             title: None,
+            backups: Default::default(),
         }
         .save(&dir.join(CONFIG_FILE))
         .unwrap();
@@ -452,7 +534,7 @@ mod tests {
         let oreyard = Oreyard::at(temp.path());
         make_server(&oreyard, "old-smp");
 
-        let stop = oreyard.backup_after_stop("old-smp").unwrap();
+        let stop = oreyard.backup_after_stop("old-smp", true).unwrap().unwrap();
         assert_eq!(stop.kind, BackupKind::AfterStop);
         assert!(
             stop.file_name.ends_with(".stop.tar.zst"),
@@ -481,8 +563,58 @@ mod tests {
         assert!(age.num_seconds().abs() < 60, "{age}");
     }
 
+    /// A backup made on stopping, as read from the folder.
+    fn stop_at(created: &str) -> Backup {
+        Backup {
+            file_name: format!("survival-{created}.stop.tar.zst"),
+            path: PathBuf::from(created),
+            size: 0,
+            kind: BackupKind::AfterStop,
+            created: NaiveDateTime::parse_from_str(created, "%Y-%m-%d_%H-%M-%S").unwrap(),
+        }
+    }
+
     #[test]
-    fn only_stop_backups_are_thinned_out() {
+    fn thins_out_by_age() {
+        let now =
+            NaiveDateTime::parse_from_str("2026-12-09_22-00-00", "%Y-%m-%d_%H-%M-%S").unwrap();
+        let stops: Vec<Backup> = [
+            "2026-12-09_21-00-00",
+            "2026-12-09_17-00-00",
+            "2026-12-08_10-00-00",
+            // The last two days: all kept.
+            "2026-12-07_23-00-00",
+            // Older: only the last of each day.
+            "2026-12-07_09-00-00",
+            "2026-12-05_20-00-00",
+            "2026-12-05_10-00-00",
+            // Older than two weeks.
+            "2026-11-20_10-00-00",
+        ]
+        .map(stop_at)
+        .into();
+        let deleted = |keep_for| -> Vec<String> {
+            to_thin_out(&stops, now, keep_for)
+                .into_iter()
+                .map(|b| b.path.display().to_string())
+                .collect()
+        };
+        assert_eq!(
+            deleted(KeepFor::TwoWeeks),
+            [
+                "2026-12-07_09-00-00",
+                "2026-12-05_10-00-00",
+                "2026-11-20_10-00-00"
+            ]
+        );
+        assert_eq!(
+            deleted(KeepFor::Month),
+            ["2026-12-07_09-00-00", "2026-12-05_10-00-00"]
+        );
+    }
+
+    #[test]
+    fn the_newest_are_kept_however_old() {
         let temp = tempfile::tempdir().unwrap();
         let oreyard = Oreyard::at(temp.path());
         make_server(&oreyard, "survival");
@@ -495,21 +627,57 @@ mod tests {
             fs::write(dir.join(name), "stop").unwrap();
         }
 
-        oreyard.backup_after_stop("survival").unwrap();
+        oreyard
+            .backup_after_stop("survival", true)
+            .unwrap()
+            .unwrap();
         let all = oreyard.backups("survival").unwrap();
-        let stops = all
+        let stops: Vec<&Backup> = all
             .iter()
             .filter(|b| b.kind == BackupKind::AfterStop)
-            .count();
-        assert_eq!(stops, STOP_BACKUPS_KEPT);
-        // The newest stayed (the one just made, then 25 Feb back to 7 Feb) ...
-        assert!(all.iter().any(|b| b.file_name.contains("2026-02-07")));
-        assert!(!all.iter().any(|b| b.file_name.contains("2026-02-06")));
-        // ... and the one made by hand was never at risk.
+            .collect();
+        // The one just made and the two newest old ones; the hand-made one was never at risk.
+        assert_eq!(stops.len(), STOP_BACKUPS_ALWAYS_KEPT);
+        assert!(stops[2].file_name.contains("2026-02-24"));
         assert!(all.iter().any(|b| b.kind == BackupKind::Manual));
-        assert_eq!(
-            oreyard.last_backup("survival").unwrap().kind,
-            BackupKind::AfterStop
+    }
+
+    #[test]
+    fn follows_the_rules_for_stops() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        make_server(&oreyard, "survival");
+        // By default: only when someone played.
+        assert_eq!(oreyard.backup_after_stop("survival", false).unwrap(), None);
+        assert!(
+            oreyard
+                .backup_after_stop("survival", true)
+                .unwrap()
+                .is_some()
+        );
+
+        let never = BackupRules {
+            after_stop: AfterStop::Never,
+            keep_for: KeepFor::Month,
+        };
+        oreyard.set_backup_rules("survival", never).unwrap();
+        assert_eq!(oreyard.server("survival").unwrap().config.backups, never);
+        assert_eq!(oreyard.backup_after_stop("survival", true).unwrap(), None);
+
+        oreyard
+            .set_backup_rules(
+                "survival",
+                BackupRules {
+                    after_stop: AfterStop::Always,
+                    ..never
+                },
+            )
+            .unwrap();
+        assert!(
+            oreyard
+                .backup_after_stop("survival", false)
+                .unwrap()
+                .is_some()
         );
     }
 

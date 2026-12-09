@@ -48,8 +48,18 @@ pub enum FeedKind {
     Chat(String),
 }
 
+/// One run of the server, from start to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Run {
+    pub start: Timestamp,
+    pub end: Timestamp,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Stored {
+    /// The last run that ended, for "last on 2 h ago, for 3 h".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_run: Option<Run>,
     #[serde(default)]
     players: BTreeMap<String, PlayerRecord>,
     #[serde(default)]
@@ -66,6 +76,8 @@ pub struct Activity {
     online: HashMap<String, Timestamp>,
     /// IDs seen in "UUID of player …" lines, used when that player's join line follows.
     ids: HashMap<String, String>,
+    /// When the server started this time, while it runs.
+    started: Option<Timestamp>,
     changed: bool,
 }
 
@@ -85,6 +97,7 @@ impl Oreyard {
             stored,
             online: HashMap::new(),
             ids: HashMap::new(),
+            started: None,
             changed: false,
         }
     }
@@ -98,6 +111,8 @@ impl Activity {
                 self.ids.insert(player.clone(), uuid.clone());
                 return false;
             }
+            // Not a visit: the app offers to let them in.
+            PlayerEvent::NotOnList(_) => return false,
             PlayerEvent::Joined(player) => {
                 let known = self.stored.players.contains_key(player)
                     || self
@@ -129,12 +144,46 @@ impl Activity {
         true
     }
 
-    /// The server has ended: everyone still online has left, as far as play time goes.
+    /// The server has started.
+    pub fn server_started(&mut self, now: Timestamp) {
+        self.started = Some(now);
+    }
+
+    /// The server has ended: everyone still online has left, and this run becomes the last
+    /// one. A normal stop prints a "left the game" for each player first, so this only
+    /// matters when the server crashed or was killed.
     pub fn server_ended(&mut self, now: Timestamp) {
         let online: Vec<String> = self.online.keys().cloned().collect();
         for player in online {
             self.end_visit(&player, now);
+            self.push(now, &player, FeedKind::Left);
         }
+        if let Some(start) = self.started.take() {
+            self.stored.last_run = Some(Run { start, end: now });
+            self.changed = true;
+        }
+    }
+
+    /// When the server started, while it runs.
+    pub fn started(&self) -> Option<Timestamp> {
+        self.started
+    }
+
+    /// Everyone who has played here, with their records, most recent first.
+    pub fn players_by_last_seen(&self) -> Vec<(&str, &PlayerRecord)> {
+        let mut players: Vec<_> = self
+            .stored
+            .players
+            .iter()
+            .map(|(name, record)| (name.as_str(), record))
+            .collect();
+        players.sort_by_key(|(_, record)| std::cmp::Reverse(record.last_seen));
+        players
+    }
+
+    /// The last run that ended.
+    pub fn last_run(&self) -> Option<Run> {
+        self.stored.last_run
     }
 
     fn end_visit(&mut self, player: &str, now: Timestamp) {
@@ -229,6 +278,30 @@ mod tests {
     }
 
     #[test]
+    fn keeps_the_last_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        oreyard.create_test_server("smp").unwrap();
+
+        let mut activity = oreyard.activity("smp");
+        assert_eq!(activity.last_run(), None);
+        activity.server_started(1000);
+        assert_eq!(activity.started(), Some(1000));
+        activity.server_ended(4600);
+        assert_eq!(activity.started(), None);
+        activity.save().unwrap();
+
+        let activity = oreyard.activity("smp");
+        assert_eq!(
+            activity.last_run(),
+            Some(Run {
+                start: 1000,
+                end: 4600
+            })
+        );
+    }
+
+    #[test]
     fn keeps_visits_and_the_feed() {
         let temp = tempfile::tempdir().unwrap();
         let oreyard = Oreyard::at(temp.path());
@@ -261,10 +334,18 @@ mod tests {
         assert_eq!(activity.player("Riya").unwrap().play_secs, 600);
         assert_eq!(activity.player("Kabir").unwrap().play_secs, 900);
         assert_eq!(activity.player("Kabir").unwrap().last_seen, 2000);
+        let order: Vec<&str> = activity
+            .players_by_last_seen()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(order, ["Kabir", "Riya"]);
         let feed: Vec<_> = activity.feed_since(1100).map(|i| i.kind.clone()).collect();
+        // Newest first: Kabir left when the server stopped, Riya before that.
         assert_eq!(
             feed,
             [
+                FeedKind::Left,
                 FeedKind::Left,
                 FeedKind::Chat("diamonds!".into()),
                 FeedKind::FirstJoin
