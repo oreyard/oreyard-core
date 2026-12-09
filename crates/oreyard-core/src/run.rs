@@ -281,6 +281,41 @@ pub(crate) fn log_message(line: &str) -> &str {
     line.split_once("]: ").map_or(line, |(_, message)| message)
 }
 
+/// The line without terminal colour codes and other control characters. Paper colours some
+/// lines (`ESC[38;2;255;255;85m` before a join, `ESC[0m` after it); left in, they'd hide what
+/// the line says and show up as boxes, and in a terminal they could do more than colour.
+pub(crate) fn plain_text(line: &str) -> String {
+    let mut text = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.next() {
+                // CSI, e.g. colours: `ESC [`, numbers and `;`, then one letter that ends it.
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC, e.g. a window title: ends with BEL or `ESC \`.
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\u{7}' || (c == '\u{1b}' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                // Anything else is ESC plus one character.
+                _ => {}
+            }
+        } else if c == '\t' || !c.is_control() {
+            text.push(c);
+        }
+    }
+    text
+}
+
 /// Reads one of Java's outputs line by line on its own thread, until Java closes it.
 fn read_output(output: impl Read + Send + 'static, console: Console) -> JoinHandle<()> {
     thread::spawn(move || {
@@ -293,7 +328,7 @@ fn read_output(output: impl Read + Send + 'static, console: Console) -> JoinHand
                 Ok(_) => {
                     // Not every Java writes valid UTF-8; a bad byte becomes "�" instead of an error.
                     let line = String::from_utf8_lossy(&bytes);
-                    console.on_line(line.trim_end_matches(['\r', '\n']).to_string());
+                    console.on_line(plain_text(line.trim_end_matches(['\r', '\n'])));
                 }
             }
         }
@@ -402,6 +437,32 @@ fn is_server_process(pid: u32, server_dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removes_colour_codes() {
+        // The real line from Paper 26.3, colours and all.
+        let line = "[17:02:35 INFO]: \u{1b}[38;2;255;255;85msuraniharsh00 joined the game\u{1b}[0m";
+        assert_eq!(
+            plain_text(line),
+            "[17:02:35 INFO]: suraniharsh00 joined the game"
+        );
+        assert_eq!(
+            crate::players::player_event(&plain_text(line)),
+            Some(crate::players::PlayerEvent::Joined("suraniharsh00".into()))
+        );
+    }
+
+    #[test]
+    fn removes_other_control_codes() {
+        assert_eq!(plain_text("a\u{1b}]0;title\u{7}b"), "ab");
+        assert_eq!(plain_text("a\u{1b}]0;title\u{1b}\\b"), "ab");
+        assert_eq!(plain_text("bell\u{7} and\ttab"), "bell and\ttab");
+        assert_eq!(
+            plain_text("plain [line] <Riya> hi"),
+            "plain [line] <Riya> hi"
+        );
+        assert_eq!(plain_text("cut off \u{1b}[38;2"), "cut off ");
+    }
     use crate::java::JavaSource;
     use crate::server::{CONFIG_FILE, ServerConfig, ServerKind};
     use std::os::unix::fs::PermissionsExt;

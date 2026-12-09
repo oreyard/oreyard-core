@@ -42,6 +42,9 @@ pub enum PlayerEvent {
 /// server announcing a join ("<Aman> Kabir joined the game" is Aman talking).
 pub fn player_event(line: &str) -> Option<PlayerEvent> {
     let message = log_message(line);
+    // Minecraft 26 labels the server's own announcements: "System chat: Riya joined the game".
+    // Players can't make that label: what they say always starts with their `<name>`.
+    let message = message.strip_prefix("System chat: ").unwrap_or(message);
     // Newer servers mark chat they couldn't verify (offline mode); the chat itself follows.
     let message = message.strip_prefix("[Not Secure] ").unwrap_or(message);
     if let Some(rest) = message.strip_prefix('<') {
@@ -340,7 +343,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reads_joins_leaves_and_chat() {
+    fn reads_joins_and_leaves() {
         assert_eq!(
             player_event("[18:30:02 INFO]: Riya joined the game"),
             Some(PlayerEvent::Joined("Riya".into()))
@@ -349,6 +352,44 @@ mod tests {
             player_event("[18:31:00] [Server thread/INFO]: Kabir_2 left the game"),
             Some(PlayerEvent::Left("Kabir_2".into()))
         );
+    }
+
+    #[test]
+    fn reads_minecraft_26_announcements() {
+        // Real lines from a Paper 26.3 server.
+        assert_eq!(
+            player_event(
+                "[16:41:15] [Server thread/INFO]: System chat: suraniharsh00 joined the game"
+            ),
+            Some(PlayerEvent::Joined("suraniharsh00".into()))
+        );
+        assert_eq!(
+            player_event(
+                "[16:43:25] [Server thread/INFO]: System chat: suraniharsh00 left the game"
+            ),
+            Some(PlayerEvent::Left("suraniharsh00".into()))
+        );
+        assert_eq!(
+            player_event("[16:43:25] [Server thread/INFO]: System chat: Stopping the server"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_player_cant_fake_the_label() {
+        assert_eq!(
+            player_event(
+                "[16:44:00] [Server thread/INFO]: <Aman> System chat: Kabir joined the game"
+            ),
+            Some(PlayerEvent::Chat {
+                player: "Aman".into(),
+                text: "System chat: Kabir joined the game".into()
+            })
+        );
+    }
+
+    #[test]
+    fn reads_chat() {
         assert_eq!(
             player_event("[18:40:09 INFO]: <Riya> we found diamonds!!"),
             Some(PlayerEvent::Chat {
