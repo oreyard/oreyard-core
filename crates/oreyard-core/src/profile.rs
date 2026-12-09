@@ -13,14 +13,45 @@ const PROFILE_FILE: &str = "profile.toml";
 struct Profile {
     #[serde(skip_serializing_if = "Option::is_none")]
     player: Option<String>,
+    /// Desktop notifications ("Riya joined"); on unless turned off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    notifications: Option<bool>,
 }
 
 impl Oreyard {
+    fn profile(&self) -> Profile {
+        fs::read_to_string(self.root().join(PROFILE_FILE))
+            .ok()
+            .and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    /// Saves the profile, keeping whatever else is in it.
+    fn save_profile(&self, profile: &Profile) -> Result<()> {
+        let text = toml::to_string(profile).expect("a profile is always valid TOML");
+        fs::create_dir_all(self.root()).map_err(|source| Error::Write {
+            path: self.root().to_path_buf(),
+            source,
+        })?;
+        let path = self.root().join(PROFILE_FILE);
+        fs::write(&path, text).map_err(|source| Error::Write { path, source })
+    }
+
     /// The owner's Minecraft name, once they've given it.
     pub fn player_name(&self) -> Option<String> {
-        let text = fs::read_to_string(self.root().join(PROFILE_FILE)).ok()?;
-        let profile: Profile = toml::from_str(&text).ok()?;
-        profile.player.filter(|name| valid_player_name(name))
+        self.profile().player.filter(|name| valid_player_name(name))
+    }
+
+    /// Does the owner want desktop notifications? Yes unless they turned them off.
+    pub fn notifications_on(&self) -> bool {
+        self.profile().notifications.unwrap_or(true)
+    }
+
+    /// Turns desktop notifications on or off.
+    pub fn set_notifications(&self, on: bool) -> Result<()> {
+        let mut profile = self.profile();
+        profile.notifications = Some(on);
+        self.save_profile(&profile)
     }
 
     /// Saves the owner's Minecraft name.
@@ -30,16 +61,9 @@ impl Oreyard {
                 name: player.to_string(),
             });
         }
-        let profile = Profile {
-            player: Some(player.to_string()),
-        };
-        let text = toml::to_string(&profile).expect("a profile is always valid TOML");
-        fs::create_dir_all(self.root()).map_err(|source| Error::Write {
-            path: self.root().to_path_buf(),
-            source,
-        })?;
-        let path = self.root().join(PROFILE_FILE);
-        fs::write(&path, text).map_err(|source| Error::Write { path, source })
+        let mut profile = self.profile();
+        profile.player = Some(player.to_string());
+        self.save_profile(&profile)
     }
 
     /// Sets up a new server for its owner: only friends on the list can join, the owner is
@@ -161,6 +185,19 @@ mod tests {
             server_name_for("A very long name for a world that goes on and on"),
             "a-very-long-name-for-a-world-tha"
         );
+    }
+
+    #[test]
+    fn keeps_each_setting_when_another_changes() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        assert!(oreyard.notifications_on());
+        oreyard.set_player_name("Alex").unwrap();
+        oreyard.set_notifications(false).unwrap();
+        assert_eq!(oreyard.player_name().as_deref(), Some("Alex"));
+        assert!(!oreyard.notifications_on());
+        oreyard.set_player_name("Riya").unwrap();
+        assert!(!oreyard.notifications_on());
     }
 
     #[test]

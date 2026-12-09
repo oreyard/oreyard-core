@@ -12,7 +12,8 @@ gets the right Java for it, so you never install Java by hand. Then it runs the 
 console and stops it safely, and it backs up and restores your worlds.
 
 This repository is the core of the [Oreyard](https://github.com/oreyard) ecosystem, written in Rust.
-A desktop app will be built on it later.
+[Oreyard Desktop](https://github.com/oreyard/oreyard-desktop), the app for running a server on your
+own PC, is built on it.
 
 > **Status: first version.** Linux only, Java Edition only (Paper and Vanilla).
 
@@ -78,6 +79,19 @@ refused.
 Backups hold the world folders and are stored as `.tar.zst` files. Restoring needs the server stopped;
 it backs up the current world first, so a restore can always be undone.
 
+When a server stops, Oreyard also backs it up by itself. Each server's `oreyard.toml` decides when
+and for how long:
+
+```toml
+[backups]
+after_stop = "if-played"   # "if-played" (default), "always" or "never"
+keep_for = "two-weeks"     # "week", "two-weeks" (default) or "month"
+```
+
+Older automatic backups are thinned out: the three newest and everything from the last two days
+stay, then the last one of each day until `keep_for` runs out. Backups you make yourself are never
+removed.
+
 ### Offline mode
 
 `oreyard new <name> --offline` sets `online-mode=false`, so players without a bought Minecraft
@@ -95,7 +109,9 @@ whitelist add <name>
 ~/.local/share/oreyard/
 ├── servers/<name>/   the server's files, plus oreyard.toml (type, version, memory, Java)
 ├── backups/<name>/   dated backups
-└── java/<version>/   Java that Oreyard downloaded itself
+├── java/<version>/   Java that Oreyard downloaded itself
+├── playit/           Oreyard Desktop's playit.gg key and addresses
+└── profile.toml      Oreyard Desktop's settings (your Minecraft name, notifications)
 ```
 
 Set `OREYARD_HOME` to use another folder, e.g. to try things out:
@@ -114,7 +130,9 @@ if there is one (`$JAVA_HOME`, your `PATH` or `/usr/lib/jvm`), and otherwise dow
 
 The code is a Cargo workspace with two crates:
 
-- `crates/oreyard-core`: the library with all the logic, to be shared with the desktop app.
+- `crates/oreyard-core`: the library with all the logic, shared with the desktop app: downloads and
+  Java, running and stopping servers, players and the friends list, activity and chat, backups,
+  `server.properties`, the launcher's version, PC and server usage, and playit.gg tunnels.
 - `crates/oreyard-cli`: the `oreyard` command, a thin layer over the core.
 
 ```sh
