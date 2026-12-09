@@ -10,6 +10,15 @@ pub enum Error {
     #[error("could not find your data folder (is $HOME set?)")]
     NoDataDir,
 
+    #[error("{0}")]
+    Playit(String),
+
+    #[error("playit.gg wasn't approved")]
+    LinkRefused,
+
+    #[error("connecting to playit.gg was stopped")]
+    LinkCancelled,
+
     #[error("could not read {}: {source}", path.display())]
     Read {
         path: PathBuf,

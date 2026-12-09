@@ -7,8 +7,14 @@ edition = "2024"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 dirs = "7.0.0"
 flate2 = "1.1.11"
+hex = "0.4.3"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 md-5 = "0.11.0"
+# playit.gg's own agent, used as a library (BSD-2). From GitHub: one of its parts isn't on
+# crates.io. Pinned to v2.1.0, the version checked against playit's service.
+playit-agent-core = { git = "https://github.com/playit-cloud/playit-agent", rev = "29f8e1318a7ae17be9f825fa2cbd485473f9acdb" }
+playit-api-client = { git = "https://github.com/playit-cloud/playit-agent", rev = "29f8e1318a7ae17be9f825fa2cbd485473f9acdb" }
+rand = "0.9.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 sha1 = "0.11.0"
@@ -16,8 +22,11 @@ sha2 = "0.11.3"
 sysinfo = { version = "0.40.5", default-features = false, features = ["system", "disk"] }
 tar = "0.4.46"
 thiserror = "2.0.21"
+tokio = { version = "1.48", features = ["rt-multi-thread", "time", "sync", "macros"] }
+tokio-util = "0.7"
 toml = "1.2.3"
 ureq = { version = "3.6.0", features = ["json"] }
+uuid = { version = "1.18", features = ["serde"] }
 zstd = "0.14.5"
 
 [dev-dependencies]

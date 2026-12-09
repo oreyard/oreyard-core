@@ -15,6 +15,7 @@ mod properties;
 mod run;
 mod server;
 mod system;
+mod tunnel;
 mod usage;
 mod world;
 
@@ -40,6 +41,7 @@ pub use properties::PROPERTIES_FILE;
 pub use run::{Console, LOCK_FILE, ServerEvent, ServerProcess, ServerState};
 pub use server::{CONFIG_FILE, Server, ServerConfig, ServerKind};
 pub use system::{MIN_MEMORY_MB, free_memory_mb, max_server_memory_mb, total_memory_mb};
+pub use tunnel::{Link, Playit, TunnelEvent, Tunnels};
 pub use usage::{Monitor, PcUsage, ProcessUsage};
 pub use world::WorldFacts;
 
@@ -68,6 +70,11 @@ impl Oreyard {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// What Oreyard keeps about playit.gg: the key and each server's address.
+    pub fn playit(&self) -> Playit {
+        Playit::new(&self.root)
     }
 
     /// The folder holding one sub-folder per server.
