@@ -1,5 +1,6 @@
 //! Minecraft's own settings file, `server.properties`: one `key=value` per line.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -25,6 +26,12 @@ impl Oreyard {
     /// (The file only appears once the server has started for the first time.)
     pub fn server_property(&self, name: &str, key: &str) -> Option<String> {
         read_property(&self.server_dir(name), key)
+    }
+
+    /// Every setting in a server's `server.properties` at once (empty before its first start),
+    /// for an app that keeps them at hand instead of reading the file again and again.
+    pub fn server_properties(&self, name: &str) -> BTreeMap<String, String> {
+        read_properties(&self.server_dir(name))
     }
 }
 
@@ -53,6 +60,18 @@ pub(crate) fn read_property(server_dir: &Path, key: &str) -> Option<String> {
         let (k, v) = split_line(line)?;
         (k == key).then(|| unescape(v))
     })
+}
+
+/// Every setting in `server.properties` in `server_dir`. Like Java, the last of two lines
+/// with the same key wins.
+pub(crate) fn read_properties(server_dir: &Path) -> BTreeMap<String, String> {
+    let Ok(text) = fs::read_to_string(server_dir.join(PROPERTIES_FILE)) else {
+        return BTreeMap::new();
+    };
+    text.lines()
+        .filter_map(split_line)
+        .map(|(k, v)| (k.to_string(), unescape(v)))
+        .collect()
 }
 
 /// A setting's key and its raw value, or `None` for comments and blank lines.
@@ -190,6 +209,14 @@ mod tests {
             read_property(&temp.path().join("missing"), "level-name"),
             None
         );
+
+        let all = read_properties(temp.path());
+        assert_eq!(all.len(), 1, "comments aren't settings");
+        assert_eq!(
+            all.get("motd").map(String::as_str),
+            Some("Come build! Diamonds at spawn \u{2764}")
+        );
+        assert!(read_properties(&temp.path().join("missing")).is_empty());
     }
 
     #[test]

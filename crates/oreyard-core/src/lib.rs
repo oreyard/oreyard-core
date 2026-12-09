@@ -5,6 +5,7 @@ mod activity;
 mod backup;
 mod catalog;
 mod error;
+mod icon;
 mod java;
 mod launcher;
 mod network;
@@ -14,6 +15,7 @@ mod properties;
 mod run;
 mod server;
 mod system;
+mod world;
 
 use std::fs;
 use std::io::ErrorKind;
@@ -23,6 +25,7 @@ pub use activity::{Activity, FeedItem, FeedKind, PlayerRecord, Timestamp};
 pub use backup::{Backup, BackupKind, Restored, STOP_BACKUPS_KEPT};
 pub use catalog::{Catalog, Checksum, JavaDownload, ServerJar};
 pub use error::{Error, Result};
+pub use icon::ICON_FILE;
 pub use java::{Java, JavaSource, java_to_install};
 pub use launcher::{GameVersion, Launcher};
 pub use network::{DEFAULT_PORT, local_address, with_port};
@@ -33,7 +36,8 @@ pub use profile::server_name_for;
 pub use properties::PROPERTIES_FILE;
 pub use run::{Console, LOCK_FILE, ServerEvent, ServerProcess, ServerState};
 pub use server::{CONFIG_FILE, Server, ServerConfig, ServerKind};
-pub use system::{MIN_MEMORY_MB, max_server_memory_mb, total_memory_mb};
+pub use system::{MIN_MEMORY_MB, free_memory_mb, max_server_memory_mb, total_memory_mb};
+pub use world::WorldFacts;
 
 /// Oreyard's data folder, normally `~/.local/share/oreyard/`, and everything kept in it.
 /// Cheap to clone: it only holds the folder's path, so each thread can have its own.

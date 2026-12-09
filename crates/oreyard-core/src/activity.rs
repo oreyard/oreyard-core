@@ -194,6 +194,18 @@ impl Activity {
         self.online.contains_key(player)
     }
 
+    /// Everyone's play time added up, in seconds, the visits going on now included: an hour
+    /// with three friends on counts three hours.
+    pub fn total_play_secs(&self, now: Timestamp) -> u64 {
+        let finished: u64 = self.stored.players.values().map(|p| p.play_secs).sum();
+        let ongoing: u64 = self
+            .online
+            .values()
+            .map(|since| u64::try_from(now - since).unwrap_or(0))
+            .sum();
+        finished + ongoing
+    }
+
     pub fn player(&self, player: &str) -> Option<&PlayerRecord> {
         self.stored.players.get(player)
     }
@@ -237,6 +249,8 @@ mod tests {
             [("Riya".to_string(), 1000), ("Kabir".to_string(), 1100)]
         );
         activity.record(&PlayerEvent::Left("Riya".into()), 1600);
+        // Riya's 600 seconds, and Kabir's 500 so far.
+        assert_eq!(activity.total_play_secs(1600), 1100);
         // The server stops with Kabir still on: his visit ends there.
         activity.server_ended(2000);
         activity.save().unwrap();

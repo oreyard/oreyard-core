@@ -11,21 +11,38 @@ pub const MIN_MEMORY_MB: u32 = 1024;
 pub fn total_memory_mb() -> Option<u32> {
     #[cfg(target_os = "linux")]
     {
-        // `/proc/meminfo` starts with a line like `MemTotal:       16303428 kB`.
-        let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let kb: u64 = info
-            .lines()
-            .find_map(|line| line.strip_prefix("MemTotal:"))?
-            .trim()
-            .strip_suffix("kB")?
-            .trim()
-            .parse()
-            .ok()?;
-        u32::try_from(kb / 1024).ok()
+        meminfo_mb("MemTotal:")
     }
     #[cfg(not(target_os = "linux"))]
     {
         // Windows comes with the Windows step.
+        None
+    }
+}
+
+/// One line of `/proc/meminfo`, which reads like `MemTotal:       16303428 kB`, in megabytes.
+#[cfg(target_os = "linux")]
+fn meminfo_mb(key: &str) -> Option<u32> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let kb: u64 = info
+        .lines()
+        .find_map(|line| line.strip_prefix(key))?
+        .trim()
+        .strip_suffix("kB")?
+        .trim()
+        .parse()
+        .ok()?;
+    u32::try_from(kb / 1024).ok()
+}
+
+/// How much of this PC's memory is free for programs right now, in megabytes.
+pub fn free_memory_mb() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        meminfo_mb("MemAvailable:")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
         None
     }
 }

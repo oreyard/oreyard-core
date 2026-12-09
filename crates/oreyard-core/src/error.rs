@@ -121,6 +121,9 @@ pub enum Error {
         path: PathBuf,
         source: std::io::Error,
     },
+
+    #[error("{} isn't a picture Oreyard can read (use a PNG or JPG)", path.display())]
+    BadPicture { path: PathBuf },
 }
 
 /// Shorthand: `Result<T>` in the core means `Result<T, Error>`.

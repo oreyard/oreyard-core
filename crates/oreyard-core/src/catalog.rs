@@ -102,6 +102,12 @@ impl Catalog {
         }
     }
 
+    /// Every full release of Minecraft, newest first ("26.4", "26.3", … "1.0"), from
+    /// Mojang's list. Snapshots and old betas are left out.
+    pub fn release_versions(&self) -> Result<Vec<String>> {
+        Ok(releases(self.mojang_manifest()?))
+    }
+
     /// Finds the server jar for one version, checking that the version exists.
     pub fn find_jar(&self, kind: ServerKind, version: &str) -> Result<ServerJar> {
         match kind {
@@ -354,6 +360,16 @@ impl Hasher {
 }
 
 /// "26.3" and "1.21.4" are full releases; "26.4-rc-2" and "1.21.9-pre4" are not.
+/// The releases in Mojang's list, in its order (newest first).
+fn releases(manifest: MojangManifest) -> Vec<String> {
+    manifest
+        .versions
+        .into_iter()
+        .filter(|entry| entry.kind == "release")
+        .map(|entry| entry.id)
+        .collect()
+}
+
 fn is_full_release(version: &str) -> bool {
     !version.contains('-')
 }
@@ -520,6 +536,21 @@ mod tests {
             Path::new("test"),
         );
         (result, out, seen)
+    }
+
+    #[test]
+    fn only_releases_are_listed() {
+        let manifest: MojangManifest = serde_json::from_str(
+            r#"{"latest": {"release": "26.4"}, "versions": [
+                {"id": "26.5-snapshot-1", "type": "snapshot", "url": "x"},
+                {"id": "26.4", "type": "release", "url": "x"},
+                {"id": "26.4-rc-2", "type": "snapshot", "url": "x"},
+                {"id": "26.3", "type": "release", "url": "x"},
+                {"id": "b1.7.3", "type": "old_beta", "url": "x"}
+            ]}"#,
+        )
+        .unwrap();
+        assert_eq!(releases(manifest), ["26.4", "26.3"]);
     }
 
     #[test]
