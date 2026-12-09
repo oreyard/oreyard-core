@@ -28,15 +28,127 @@ impl Oreyard {
     }
 }
 
+impl Oreyard {
+    /// Changes one setting in a server's `server.properties`, keeping every other line and
+    /// comment as it was; adds the setting at the end if it isn't there yet. Creates the file if
+    /// the server has never started. A running server only reads the file when it starts, so
+    /// the change applies from its next start.
+    pub fn set_server_property(&self, name: &str, key: &str, value: &str) -> Result<()> {
+        self.server(name)?;
+        let path = self.server_dir(name).join(PROPERTIES_FILE);
+        let text = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(source) => return Err(Error::Read { path, source }),
+        };
+        let text = with_property(&text, key, value);
+        fs::write(&path, text).map_err(|source| Error::Write { path, source })
+    }
+}
+
 /// Reads one setting from `server.properties` in `server_dir`.
 pub(crate) fn read_property(server_dir: &Path, key: &str) -> Option<String> {
     let text = fs::read_to_string(server_dir.join(PROPERTIES_FILE)).ok()?;
-    text.lines()
-        .filter(|line| !line.starts_with('#'))
-        .find_map(|line| {
-            let (k, v) = line.split_once('=')?;
-            (k.trim() == key).then(|| v.trim().to_string())
-        })
+    text.lines().find_map(|line| {
+        let (k, v) = split_line(line)?;
+        (k == key).then(|| unescape(v))
+    })
+}
+
+/// A setting's key and its raw value, or `None` for comments and blank lines.
+fn split_line(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim_start();
+    if line.starts_with(['#', '!']) {
+        return None;
+    }
+    let (k, v) = line.split_once('=')?;
+    Some((k.trim(), v.trim_start()))
+}
+
+/// `text` with `key` set to `value`: the first line with that key changes, any later
+/// duplicates go (Java would let the last one win), and everything else stays.
+fn with_property(text: &str, key: &str, value: &str) -> String {
+    let new_line = format!("{key}={}", escape(value));
+    let mut out = String::with_capacity(text.len() + new_line.len() + 1);
+    let mut done = false;
+    for line in text.lines() {
+        if split_line(line).is_some_and(|(k, _)| k == key) {
+            if !done {
+                out.push_str(&new_line);
+                out.push('\n');
+                done = true;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !done {
+        out.push_str(&new_line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Writes a value the way Java's `Properties` reads it: a backslash before `\`, `=`, `:`, `#`
+/// and `!`, and anything outside plain ASCII as `\uXXXX`, which every Minecraft version reads
+/// (older ones don't read the file as UTF-8). Line breaks can't be part of a value: they become
+/// spaces.
+fn escape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for (i, c) in value.chars().enumerate() {
+        match c {
+            '\\' | '=' | ':' | '#' | '!' => {
+                out.push('\\');
+                out.push(c);
+            }
+            // A space at the very start would be read as part of the `=` before it.
+            ' ' if i == 0 => out.push_str("\\ "),
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
+            c => {
+                // Outside the basic range a character is two UTF-16 units, each written alone.
+                let mut units = [0u16; 2];
+                for unit in c.encode_utf16(&mut units) {
+                    out.push_str(&format!("\\u{unit:04x}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Reads a value written with Java's escapes (the opposite of [`escape`]).
+fn unescape(raw: &str) -> String {
+    let raw = raw.trim_end();
+    let mut units: Vec<u16> = Vec::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            let mut buf = [0u16; 2];
+            units.extend_from_slice(c.encode_utf16(&mut buf));
+            continue;
+        }
+        match chars.next() {
+            Some('u') => {
+                let hex: String = chars.by_ref().take(4).collect();
+                match u16::from_str_radix(&hex, 16) {
+                    Ok(unit) => units.push(unit),
+                    Err(_) => units.extend("\\u".encode_utf16().chain(hex.encode_utf16())),
+                }
+            }
+            Some('n') => units.push(u16::from(b'\n')),
+            Some('t') => units.push(u16::from(b'\t')),
+            Some('r') => units.push(u16::from(b'\r')),
+            Some('f') => units.push(0x0c),
+            Some(other) => {
+                let mut buf = [0u16; 2];
+                units.extend_from_slice(other.encode_utf16(&mut buf));
+            }
+            None => {}
+        }
+    }
+    String::from_utf16_lossy(&units)
 }
 
 /// Sets up a new server for offline mode, with the whitelist on.
@@ -60,6 +172,15 @@ mod tests {
             Some("smp")
         );
         assert_eq!(read_property(temp.path(), "motd").as_deref(), Some("A=B"));
+        fs::write(
+            temp.path().join(PROPERTIES_FILE),
+            "motd=Come build\\! Diamonds at spawn \\u2764\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_property(temp.path(), "motd").as_deref(),
+            Some("Come build! Diamonds at spawn \u{2764}")
+        );
         assert_eq!(
             read_property(temp.path(), "online-mode"),
             None,
@@ -69,6 +190,66 @@ mod tests {
             read_property(&temp.path().join("missing"), "level-name"),
             None
         );
+    }
+
+    #[test]
+    fn changes_one_setting_and_keeps_the_rest() {
+        let text = "#Minecraft server properties\n#Tue Dec 08 2026\ndifficulty=easy\nmotd=Hi\n\npvp=true\n";
+        assert_eq!(
+            with_property(text, "difficulty", "hard"),
+            "#Minecraft server properties\n#Tue Dec 08 2026\ndifficulty=hard\nmotd=Hi\n\npvp=true\n"
+        );
+        // Not there yet: added at the end.
+        assert!(with_property(text, "max-players", "10").ends_with("pvp=true\nmax-players=10\n"));
+        // A commented-out line is a comment, not the setting.
+        assert_eq!(
+            with_property("#pvp=false\n", "pvp", "true"),
+            "#pvp=false\npvp=true\n"
+        );
+        // Duplicates: the first is changed, later ones go.
+        assert_eq!(with_property("a=1\na=2\n", "a", "3"), "a=3\n");
+    }
+
+    #[test]
+    fn values_survive_the_round_trip() {
+        for value in [
+            "Come build! Diamonds at spawn",
+            "a=b: #1",
+            "Café 🌍 club",
+            " leading space",
+            "back\\slash",
+        ] {
+            assert_eq!(
+                unescape(&escape(value)),
+                value,
+                "{value:?} as {}",
+                escape(value)
+            );
+        }
+        assert_eq!(escape("Café 🌍"), "Caf\\u00e9 \\ud83c\\udf0d");
+        assert_eq!(escape("two\nlines"), "two lines");
+    }
+
+    #[test]
+    fn writes_to_the_server() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        oreyard
+            .create_test_server("smp")
+            .expect("a server to change");
+        oreyard
+            .set_server_property("smp", "motd", "Hi! :)")
+            .unwrap();
+        oreyard.set_server_property("smp", "pvp", "false").unwrap();
+        assert_eq!(
+            oreyard.server_property("smp", "motd").as_deref(),
+            Some("Hi! :)")
+        );
+        assert_eq!(
+            oreyard.server_property("smp", "pvp").as_deref(),
+            Some("false")
+        );
+        assert!(oreyard.set_server_property("nope", "pvp", "false").is_err());
     }
 
     #[test]

@@ -1,27 +1,35 @@
 //! The Oreyard core: the real logic for creating, running and managing Minecraft servers.
 //! The `oreyard` command uses it now; the desktop app and the cloud panel will later.
 
+mod activity;
 mod backup;
 mod catalog;
 mod error;
 mod java;
 mod network;
+mod players;
 mod properties;
 mod run;
 mod server;
+mod system;
 
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-pub use backup::{Backup, Restored};
+pub use activity::{Activity, FeedItem, FeedKind, PlayerRecord, Timestamp};
+pub use backup::{Backup, BackupKind, Restored, STOP_BACKUPS_KEPT};
 pub use catalog::{Catalog, Checksum, JavaDownload, ServerJar};
 pub use error::{Error, Result};
 pub use java::{Java, JavaSource, java_to_install};
 pub use network::{DEFAULT_PORT, local_address, with_port};
+pub use players::{
+    Friend, FriendChange, PlayerEvent, offline_uuid, player_event, valid_player_name,
+};
 pub use properties::PROPERTIES_FILE;
 pub use run::{Console, LOCK_FILE, ServerEvent, ServerProcess, ServerState};
 pub use server::{CONFIG_FILE, Server, ServerConfig, ServerKind};
+pub use system::{MIN_MEMORY_MB, max_server_memory_mb, total_memory_mb};
 
 /// Oreyard's data folder, normally `~/.local/share/oreyard/`, and everything kept in it.
 /// Cheap to clone: it only holds the folder's path, so each thread can have its own.
@@ -320,6 +328,26 @@ pub fn validate_name(name: &str) -> Result<()> {
         return invalid("it must start with a letter or digit");
     }
     Ok(())
+}
+
+/// For tests in every module: a minimal server (a Vanilla config, no world yet).
+#[cfg(test)]
+impl Oreyard {
+    pub(crate) fn create_test_server(&self, name: &str) -> Result<PathBuf> {
+        let dir = self.server_dir(name);
+        fs::create_dir_all(&dir).map_err(|source| Error::Write {
+            path: dir.clone(),
+            source,
+        })?;
+        ServerConfig {
+            kind: ServerKind::Vanilla,
+            version: String::from("1.20.4"),
+            memory_mb: 1024,
+            java: 17,
+        }
+        .save(&dir.join(CONFIG_FILE))?;
+        Ok(dir)
+    }
 }
 
 #[cfg(test)]

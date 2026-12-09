@@ -98,6 +98,18 @@ pub enum Error {
     #[error("{} holds no world folders", path.display())]
     BadBackup { path: PathBuf },
 
+    #[error("\"{name}\" isn't a Minecraft name: use 1 to 16 letters, digits or _")]
+    InvalidPlayerName { name: String },
+
+    #[error("no Minecraft account is called \"{name}\"; check the spelling")]
+    NoSuchPlayer { name: String },
+
+    #[error("{} is not a valid player list: {source}", path.display())]
+    BadPlayerFile {
+        path: PathBuf,
+        source: serde_json::Error,
+    },
+
     #[error("level-name \"{level}\" in server.properties is not a plain folder name")]
     BadLevelName { level: String },
 

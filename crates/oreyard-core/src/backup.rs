@@ -5,6 +5,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use chrono::{DateTime, Local, NaiveDateTime};
+
 use crate::Oreyard;
 use crate::error::{Error, Result};
 use crate::run::Lock;
@@ -13,6 +15,44 @@ use crate::run::Lock;
 const ZSTD_LEVEL: i32 = 3;
 /// The temporary folder a backup is unpacked into before it replaces the world.
 const RESTORING_DIR: &str = ".oreyard-restoring";
+/// How many backups made on stopping are kept. Older ones are deleted when a new one is made.
+/// Backups made by hand, and the safety copies made before a restore, are never deleted
+/// automatically.
+pub const STOP_BACKUPS_KEPT: usize = 20;
+const EXTENSION: &str = ".tar.zst";
+
+/// Why a backup was made. It's part of the file name (`<name>-<date>.stop.tar.zst`); server
+/// names can't contain dots, so the tag can't be confused with the name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupKind {
+    /// Made by hand (`oreyard backup`, "Back up now"). No tag.
+    Manual,
+    /// Made automatically when the server stopped. Tag `.stop`.
+    AfterStop,
+    /// The world as it was just before a restore replaced it. Tag `.before-restore`.
+    BeforeRestore,
+}
+
+impl BackupKind {
+    fn tag(self) -> &'static str {
+        match self {
+            BackupKind::Manual => "",
+            BackupKind::AfterStop => ".stop",
+            BackupKind::BeforeRestore => ".before-restore",
+        }
+    }
+
+    /// The kind, and the name without tag and extension, from a backup's file name.
+    fn from_file_name(file_name: &str) -> (BackupKind, &str) {
+        let base = file_name.strip_suffix(EXTENSION).unwrap_or(file_name);
+        for kind in [BackupKind::AfterStop, BackupKind::BeforeRestore] {
+            if let Some(rest) = base.strip_suffix(kind.tag()) {
+                return (kind, rest);
+            }
+        }
+        (BackupKind::Manual, base)
+    }
+}
 
 /// One backup file in `backups/<name>/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,6 +62,9 @@ pub struct Backup {
     pub path: PathBuf,
     /// Size in bytes.
     pub size: u64,
+    pub kind: BackupKind,
+    /// When it was made, in local time: from the file name, or else the file's own time.
+    pub created: NaiveDateTime,
 }
 
 /// What a restore did.
@@ -48,28 +91,28 @@ impl Oreyard {
             Err(source) => return Err(Error::Read { path: dir, source }),
         };
 
-        let mut found: Vec<(SystemTime, Backup)> = Vec::new();
+        let mut found = Vec::new();
         for entry in entries.flatten() {
             let file_name = entry.file_name().to_string_lossy().into_owned();
-            if !file_name.ends_with(".tar.zst") {
+            if !file_name.ends_with(EXTENSION) {
                 continue; // e.g. a `.part` file from a backup that was interrupted
             }
             let Ok(meta) = entry.metadata() else { continue };
             let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             found.push((
+                describe(name, file_name, entry.path(), meta.len(), modified),
                 modified,
-                Backup {
-                    file_name,
-                    path: entry.path(),
-                    size: meta.len(),
-                },
             ));
         }
-        found.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.file_name.cmp(&a.1.file_name))
+        // Newest first. Names only go down to the second, so the files' own exact times decide
+        // between backups made in the same second.
+        found.sort_by(|(a, a_modified), (b, b_modified)| {
+            b.created
+                .cmp(&a.created)
+                .then_with(|| b_modified.cmp(a_modified))
+                .then_with(|| b.file_name.cmp(&a.file_name))
         });
-        Ok(found.into_iter().map(|(_, backup)| backup).collect())
+        Ok(found.into_iter().map(|(backup, _)| backup).collect())
     }
 
     /// Packs the server's world into a new dated backup. Refused while the server runs: a
@@ -79,7 +122,40 @@ impl Oreyard {
         let dir = self.server_dir(name);
         // Holding the lock also stops `oreyard run` from starting the server halfway through.
         let _lock = Lock::claim(&dir, name)?;
-        self.write_backup(name, &dir)
+        self.write_backup(name, &dir, BackupKind::Manual)
+    }
+
+    /// Backs up a server while it runs. Only safe once the server has stopped writing the
+    /// world: send `save-off`, then `save-all flush`, and wait until it prints "Saved the game"
+    /// before calling this; send `save-on` afterwards, whatever this returns.
+    pub fn backup_running(&self, name: &str) -> Result<Backup> {
+        self.server(name)?;
+        let dir = self.server_dir(name);
+        self.write_backup(name, &dir, BackupKind::Manual)
+    }
+
+    /// The automatic backup made each time the server has stopped. Keeps the newest
+    /// [`STOP_BACKUPS_KEPT`] of these and deletes older ones; other backups are left alone.
+    pub fn backup_after_stop(&self, name: &str) -> Result<Backup> {
+        self.server(name)?;
+        let dir = self.server_dir(name);
+        let _lock = Lock::claim(&dir, name)?;
+        let backup = self.write_backup(name, &dir, BackupKind::AfterStop)?;
+        let old = self
+            .backups(name)?
+            .into_iter()
+            .filter(|b| b.kind == BackupKind::AfterStop)
+            .skip(STOP_BACKUPS_KEPT);
+        for old in old {
+            // A backup that can't be deleted now is retried after the next stop.
+            let _ = fs::remove_file(&old.path);
+        }
+        Ok(backup)
+    }
+
+    /// The newest backup, if there is one.
+    pub fn last_backup(&self, name: &str) -> Option<Backup> {
+        self.backups(name).ok()?.into_iter().next()
     }
 
     /// Replaces the server's world with a backup. `wanted` is the backup's file name, or just
@@ -125,7 +201,7 @@ impl Oreyard {
         let safety_backup = if current_worlds.is_empty() {
             None
         } else {
-            Some(self.write_backup(name, dir)?)
+            Some(self.write_backup(name, dir, BackupKind::BeforeRestore)?)
         };
 
         // 3. Swap: the current world folders go, the backup's folders move in.
@@ -147,10 +223,13 @@ impl Oreyard {
 
     /// Finds a backup by file name, or by just its date part.
     pub fn find_backup(&self, name: &str, wanted: &str) -> Result<Backup> {
-        let with_name = format!("{name}-{wanted}.tar.zst");
+        let with_name = format!("{name}-{wanted}");
         self.backups(name)?
             .into_iter()
-            .find(|b| b.file_name == wanted || b.file_name == with_name)
+            .find(|b| {
+                let (_, base) = BackupKind::from_file_name(&b.file_name);
+                b.file_name == wanted || base == with_name
+            })
             .ok_or_else(|| Error::NoSuchBackup {
                 name: name.to_string(),
                 backup: wanted.to_string(),
@@ -158,7 +237,7 @@ impl Oreyard {
     }
 
     /// Writes a backup of the world folders. The caller must hold the server's lock.
-    fn write_backup(&self, name: &str, dir: &Path) -> Result<Backup> {
+    fn write_backup(&self, name: &str, dir: &Path, kind: BackupKind) -> Result<Backup> {
         let worlds = world_dirs(dir)?;
         if worlds.is_empty() {
             return Err(Error::NoWorld {
@@ -174,11 +253,12 @@ impl Oreyard {
 
         // Local time, so the name matches the clock on the wall. Two backups in the same
         // second get `-2`, `-3`, ... added.
-        let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string();
-        let mut file_name = format!("{name}-{stamp}.tar.zst");
+        let stamp = Local::now().format(STAMP).to_string();
+        let tag = kind.tag();
+        let mut file_name = format!("{name}-{stamp}{tag}{EXTENSION}");
         let mut n = 2;
         while backups_dir.join(&file_name).exists() {
-            file_name = format!("{name}-{stamp}-{n}.tar.zst");
+            file_name = format!("{name}-{stamp}-{n}{tag}{EXTENSION}");
             n += 1;
         }
         let path = backups_dir.join(&file_name);
@@ -196,12 +276,39 @@ impl Oreyard {
         }
         result?;
 
-        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        Ok(Backup {
-            file_name,
-            path,
-            size,
-        })
+        let meta = fs::metadata(&path).ok();
+        let size = meta.as_ref().map_or(0, |m| m.len());
+        let modified = meta
+            .and_then(|m| m.modified().ok())
+            .unwrap_or_else(SystemTime::now);
+        Ok(describe(name, file_name, path, size, modified))
+    }
+}
+
+/// How the date is written in a backup's file name.
+const STAMP: &str = "%Y-%m-%d_%H-%M-%S";
+
+/// A [`Backup`] for a file: its kind and date come from its name.
+fn describe(
+    name: &str,
+    file_name: String,
+    path: PathBuf,
+    size: u64,
+    modified: SystemTime,
+) -> Backup {
+    let (kind, base) = BackupKind::from_file_name(&file_name);
+    let created = base
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix('-'))
+        .and_then(|rest| rest.get(..19))
+        .and_then(|stamp| NaiveDateTime::parse_from_str(stamp, STAMP).ok())
+        .unwrap_or_else(|| DateTime::<Local>::from(modified).naive_local());
+    Backup {
+        file_name,
+        path,
+        size,
+        kind,
+        created,
     }
 }
 
@@ -336,6 +443,73 @@ mod tests {
 
         let missing = oreyard.restore("survival", "1999-01-01").unwrap_err();
         assert!(matches!(missing, Error::NoSuchBackup { .. }), "{missing}");
+    }
+
+    #[test]
+    fn kinds_are_in_the_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        make_server(&oreyard, "old-smp");
+
+        let stop = oreyard.backup_after_stop("old-smp").unwrap();
+        assert_eq!(stop.kind, BackupKind::AfterStop);
+        assert!(
+            stop.file_name.ends_with(".stop.tar.zst"),
+            "{}",
+            stop.file_name
+        );
+
+        // A restore saves the world it replaces as a before-restore backup, and the date alone
+        // still finds a tagged backup.
+        let date = stop
+            .file_name
+            .trim_start_matches("old-smp-")
+            .trim_end_matches(".stop.tar.zst");
+        let restored = oreyard.restore("old-smp", date).unwrap();
+        assert_eq!(restored.backup.file_name, stop.file_name);
+        let safety = restored.safety_backup.unwrap();
+        assert_eq!(safety.kind, BackupKind::BeforeRestore);
+
+        let manual = oreyard.backup("old-smp").unwrap();
+        assert_eq!(manual.kind, BackupKind::Manual);
+
+        // Read back from the folder, the kinds and dates are the same, newest first.
+        let all = oreyard.backups("old-smp").unwrap();
+        assert_eq!(all, [manual, safety, stop.clone()]);
+        let age = Local::now().naive_local() - stop.created;
+        assert!(age.num_seconds().abs() < 60, "{age}");
+    }
+
+    #[test]
+    fn only_stop_backups_are_thinned_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        make_server(&oreyard, "survival");
+        let dir = oreyard.backups_dir("survival");
+        fs::create_dir_all(&dir).unwrap();
+        // Old backups, one a day: 25 made on stopping, and one made by hand before them all.
+        fs::write(dir.join("survival-2026-01-01_10-00-00.tar.zst"), "hand").unwrap();
+        for day in 1..=25 {
+            let name = format!("survival-2026-02-{day:02}_10-00-00.stop.tar.zst");
+            fs::write(dir.join(name), "stop").unwrap();
+        }
+
+        oreyard.backup_after_stop("survival").unwrap();
+        let all = oreyard.backups("survival").unwrap();
+        let stops = all
+            .iter()
+            .filter(|b| b.kind == BackupKind::AfterStop)
+            .count();
+        assert_eq!(stops, STOP_BACKUPS_KEPT);
+        // The newest stayed (the one just made, then 25 Feb back to 7 Feb) ...
+        assert!(all.iter().any(|b| b.file_name.contains("2026-02-07")));
+        assert!(!all.iter().any(|b| b.file_name.contains("2026-02-06")));
+        // ... and the one made by hand was never at risk.
+        assert!(all.iter().any(|b| b.kind == BackupKind::Manual));
+        assert_eq!(
+            oreyard.last_backup("survival").unwrap().kind,
+            BackupKind::AfterStop
+        );
     }
 
     #[test]

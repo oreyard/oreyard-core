@@ -22,6 +22,7 @@ use crate::server::ServerKind;
 const MOJANG_MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 const PAPER_API: &str = "https://fill.papermc.io/v3/projects/paper";
 const ADOPTIUM_API: &str = "https://api.adoptium.net/v3";
+const MOJANG_PROFILES: &str = "https://api.mojang.com/users/profiles/minecraft";
 const USER_AGENT: &str = concat!(
     "oreyard/",
     env!("CARGO_PKG_VERSION"),
@@ -244,6 +245,31 @@ impl Catalog {
         self.get_json(MOJANG_MANIFEST)
     }
 
+    /// Looks up a Minecraft account by name at Mojang: its exact name (with the right capital
+    /// letters) and its ID, or `None` if no account has that name. This is what a server in
+    /// online mode does itself when someone is added to its whitelist.
+    pub fn lookup_player(&self, name: &str) -> Result<Option<(String, String)>> {
+        #[derive(Deserialize)]
+        struct Profile {
+            id: String,
+            name: String,
+        }
+        let url = format!("{MOJANG_PROFILES}/{name}");
+        match self.agent.get(&url).call() {
+            // Mojang answers "not found" with 404 (or, in the past, an empty 204).
+            Ok(response) if response.status() == 204 => Ok(None),
+            Ok(mut response) => {
+                let profile: Profile = response
+                    .body_mut()
+                    .read_json()
+                    .map_err(|e| http_error(&url, e))?;
+                Ok(Some((profile.name, dashed_uuid(&profile.id))))
+            }
+            Err(ureq::Error::StatusCode(404)) => Ok(None),
+            Err(e) => Err(http_error(&url, e)),
+        }
+    }
+
     fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
         self.agent
             .get(url)
@@ -335,6 +361,21 @@ fn is_full_release(version: &str) -> bool {
 /// Builds come newest first; the first STABLE one is the one to use.
 fn newest_stable(builds: Vec<PaperBuild>) -> Option<PaperBuild> {
     builds.into_iter().find(|b| b.channel == "STABLE")
+}
+
+/// Mojang writes IDs without dashes; the server's files have them (8-4-4-4-12).
+fn dashed_uuid(id: &str) -> String {
+    if id.len() != 32 || id.contains('-') {
+        return id.to_string();
+    }
+    format!(
+        "{}-{}-{}-{}-{}",
+        &id[..8],
+        &id[8..12],
+        &id[12..16],
+        &id[16..20],
+        &id[20..]
+    )
 }
 
 fn http_error(url: &str, source: ureq::Error) -> Error {

@@ -277,7 +277,7 @@ impl Console {
 /// The text after the log prefix, e.g. `Done (8.2s)! …` from
 /// `[19:38:44] [Server thread/INFO]: Done (8.2s)! …`. A player's chat always starts with their
 /// name in `<…>`, so chat can never look like one of the server's own messages.
-fn log_message(line: &str) -> &str {
+pub(crate) fn log_message(line: &str) -> &str {
     line.split_once("]: ").map_or(line, |(_, message)| message)
 }
 

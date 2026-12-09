@@ -10,8 +10,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use dialoguer::{Confirm, Input, Select};
 use indicatif::{ProgressBar, ProgressStyle};
 use oreyard_core::{
-    Catalog, Java, JavaSource, NewServerOptions, Oreyard, Server, ServerEvent, ServerKind,
-    ServerState, java_to_install,
+    BackupKind, Catalog, Java, JavaSource, NewServerOptions, Oreyard, STOP_BACKUPS_KEPT, Server,
+    ServerEvent, ServerKind, ServerState, java_to_install,
 };
 
 /// Prints a line, like `println!`, but never crashes when nobody reads the output any more.
@@ -354,6 +354,20 @@ fn run(name: &str) -> Result<()> {
     match end {
         ServerState::Stopped => {
             out!("\"{name}\" stopped.");
+            // A backup every time the server stops, so a world can always go back to how it
+            // was at the end of any session. Only the newest of these are kept.
+            let backup = with_spinner(&format!("Backing up \"{name}\""), || {
+                oreyard.backup_after_stop(name)
+            });
+            match backup {
+                Ok(backup) => out!(
+                    "Backed up: {} ({}). The newest {STOP_BACKUPS_KEPT} of these are kept.",
+                    backup.file_name,
+                    human_size(backup.size)
+                ),
+                // The world itself is fine; only the copy failed. Say so, but don't fail the run.
+                Err(error) => eprintln!("Couldn't back up \"{name}\" after stopping: {error}"),
+            }
             Ok(())
         }
         ServerState::Crashed { code: Some(code) } => {
@@ -389,7 +403,16 @@ fn restore(name: &str, wanted: Option<&str>, yes: bool) -> Result<()> {
         } else {
             out!("Backups of \"{name}\", newest first:");
             for backup in &backups {
-                out!("  {}  ({})", backup.file_name, human_size(backup.size));
+                let why = match backup.kind {
+                    BackupKind::Manual => "made by hand",
+                    BackupKind::AfterStop => "when it stopped",
+                    BackupKind::BeforeRestore => "before a restore",
+                };
+                out!(
+                    "  {}  ({}, {why})",
+                    backup.file_name,
+                    human_size(backup.size)
+                );
             }
             out!("Put one back with `oreyard restore {name} <backup>`.");
         }
