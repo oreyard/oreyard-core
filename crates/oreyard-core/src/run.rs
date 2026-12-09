@@ -442,6 +442,7 @@ exit 3"#,
             version: String::from("26.3"),
             memory_mb: 1024,
             java: 21,
+            title: None,
         };
         let dir = oreyard.server_dir(name);
         fs::create_dir_all(&dir).unwrap();

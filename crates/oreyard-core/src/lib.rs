@@ -6,8 +6,10 @@ mod backup;
 mod catalog;
 mod error;
 mod java;
+mod launcher;
 mod network;
 mod players;
+mod profile;
 mod properties;
 mod run;
 mod server;
@@ -22,10 +24,12 @@ pub use backup::{Backup, BackupKind, Restored, STOP_BACKUPS_KEPT};
 pub use catalog::{Catalog, Checksum, JavaDownload, ServerJar};
 pub use error::{Error, Result};
 pub use java::{Java, JavaSource, java_to_install};
+pub use launcher::{GameVersion, Launcher};
 pub use network::{DEFAULT_PORT, local_address, with_port};
 pub use players::{
     Friend, FriendChange, PlayerEvent, offline_uuid, player_event, valid_player_name,
 };
+pub use profile::server_name_for;
 pub use properties::PROPERTIES_FILE;
 pub use run::{Console, LOCK_FILE, ServerEvent, ServerProcess, ServerState};
 pub use server::{CONFIG_FILE, Server, ServerConfig, ServerKind};
@@ -172,6 +176,7 @@ impl Oreyard {
             version: jar.version.clone(),
             memory_mb: options.memory_mb,
             java: jar.java,
+            title: None,
         };
         let result = fill_server_dir(&dir, jar, &config, options.offline, catalog, on_progress);
         if result.is_err() {
@@ -344,6 +349,7 @@ impl Oreyard {
             version: String::from("1.20.4"),
             memory_mb: 1024,
             java: 17,
+            title: None,
         }
         .save(&dir.join(CONFIG_FILE))?;
         Ok(dir)
@@ -360,6 +366,7 @@ mod tests {
             version: String::from("1.21.4"),
             memory_mb: 2048,
             java: 21,
+            title: None,
         }
     }
 

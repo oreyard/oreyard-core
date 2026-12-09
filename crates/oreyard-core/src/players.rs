@@ -267,6 +267,14 @@ impl Oreyard {
 
     /// A player's exact name and ID, the way this server identifies them.
     fn player_id(&self, dir: &Path, player: &str) -> Result<(String, String)> {
+        // Already on the list (made admin after being added): no need to look them up again.
+        if let Ok(whitelist) = read_entries(&dir.join(WHITELIST_FILE))
+            && let Some(entry) = whitelist
+                .iter()
+                .find(|e| e.name.eq_ignore_ascii_case(player))
+        {
+            return Ok((entry.name.clone(), entry.uuid.clone()));
+        }
         if read_property(dir, "online-mode").as_deref() == Some("false") {
             return Ok((player.to_string(), offline_uuid(player)));
         }

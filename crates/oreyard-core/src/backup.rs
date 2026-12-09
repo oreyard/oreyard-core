@@ -386,6 +386,7 @@ mod tests {
             version: String::from("1.20.1"),
             memory_mb: 1024,
             java: 17,
+            title: None,
         }
         .save(&dir.join(CONFIG_FILE))
         .unwrap();

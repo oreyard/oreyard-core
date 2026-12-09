@@ -50,6 +50,10 @@ pub struct ServerConfig {
     pub memory_mb: u32,
     /// The Java major version the server needs, e.g. 21.
     pub java: u32,
+    /// The name people chose for it, as they typed it ("Surani's World"); the folder name
+    /// is made from it. Servers made by the `oreyard` command have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 impl ServerConfig {
@@ -82,4 +86,15 @@ pub struct Server {
     pub config: ServerConfig,
     /// Whether its Java is running right now (see `Oreyard::running_pid`).
     pub running: bool,
+}
+
+impl Server {
+    /// The name to show people: its title, or else its folder name.
+    pub fn title(&self) -> &str {
+        self.config
+            .title
+            .as_deref()
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or(&self.name)
+    }
 }
