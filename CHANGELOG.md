@@ -5,6 +5,19 @@ style.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-11
+
+For the app; the `oreyard` command works as before.
+
+### Added
+
+- How long each player played, day by day.
+- Players' faces, cut out of their skins: from Mojang, and in offline mode from TLauncher first.
+
+### Changed
+
+- Oreyard Core has its own address now: https://github.com/oreyard/oreyard-core.
+
 ## [0.1.1] - 2026-12-10
 
 ### Added
