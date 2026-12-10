@@ -15,12 +15,12 @@ This repository is the core of the [Oreyard](https://github.com/oreyard) ecosyst
 [Oreyard Desktop](https://github.com/oreyard/oreyard-desktop), the app for running a server on your
 own PC, is built on it.
 
-> **Status: first version.** Linux only, Java Edition only (Paper and Vanilla).
+> **Status: early.** For Linux and Windows, Java Edition only (Paper and Vanilla).
 
 ## Install
 
 Download the newest version from [Releases](https://github.com/oreyard/oreyard/releases): one file for
-any 64-bit Linux, with nothing else to install. Each release says how.
+64-bit Linux or Windows, with nothing else to install. Each release says how.
 
 To build it yourself instead, you need [Rust](https://rustup.rs):
 
@@ -116,6 +116,8 @@ whitelist add <name>
 ├── playit/           Oreyard Desktop's playit.gg key and addresses
 └── profile.toml      Oreyard Desktop's settings (your Minecraft name, notifications)
 ```
+
+On Windows, the folder is `%LOCALAPPDATA%\oreyard`.
 
 Set `OREYARD_HOME` to use another folder, e.g. to try things out:
 

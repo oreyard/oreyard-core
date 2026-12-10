@@ -3,7 +3,7 @@ name: release
 # Make a release with `scripts/release.sh 0.1.0`, then push the tag it creates: this tests and
 # builds everything, and publishes it on GitHub with that version's CHANGELOG section as notes.
 #
-# To try it without publishing, run the "ci" workflow by hand: it builds the same file.
+# To try it without publishing, run the "ci" workflow by hand: it builds the same files.
 
 on:
   push:
@@ -52,6 +52,11 @@ jobs:
           name: oreyard-linux-x86_64
           path: dist
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: oreyard-windows-x86_64
+          path: dist
+
       - name: checksums
         run: cd dist && sha256sum * > SHA256SUMS
 
@@ -65,13 +70,19 @@ jobs:
             echo
             echo "## Install"
             echo
-            echo "One file for any 64-bit Linux. Nothing else to install."
+            echo "One file for any 64-bit Linux, and one for 64-bit Windows 10 and 11. Nothing else to"
+            echo "install."
+            echo
+            echo "Linux:"
             echo
             echo '```sh'
             echo "curl -LO $url/oreyard-$tag-linux-x86_64.tar.gz"
             echo "tar -xzf oreyard-$tag-linux-x86_64.tar.gz"
             echo "install -Dm 755 oreyard-$tag-linux-x86_64/oreyard ~/.local/bin/oreyard"
             echo '```'
+            echo
+            echo "Windows: download \`oreyard-$tag-windows-x86_64.zip\` below, unpack it, open a terminal in"
+            echo "its folder and type \`.\oreyard.exe\`."
           } > notes.md
 
       # A tag with a dash, like v0.2.0-beta.1, is published as a pre-release.
