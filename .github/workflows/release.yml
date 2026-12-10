@@ -1,0 +1,86 @@
+name: release
+
+# Make a release with `scripts/release.sh 0.1.0`, then push the tag it creates: this tests and
+# builds everything, and publishes it on GitHub with that version's CHANGELOG section as notes.
+#
+# To try it without publishing, run the "ci" workflow by hand: it builds the same file.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    name: version and changelog
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: the tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME doesn't match version $version in Cargo.toml. Use scripts/release.sh."
+            exit 1
+          fi
+
+      - name: the changelog has a section for it
+        run: |
+          if [ -z "$(scripts/changelog-section.sh "${GITHUB_REF_NAME#v}")" ]; then
+            echo "::error::CHANGELOG.md has no section for ${GITHUB_REF_NAME#v}. Use scripts/release.sh."
+            exit 1
+          fi
+
+  build:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: publish the release
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: oreyard-linux-x86_64
+          path: dist
+
+      - name: checksums
+        run: cd dist && sha256sum * > SHA256SUMS
+
+      - name: release notes from the changelog
+        run: |
+          set -eu
+          tag="$GITHUB_REF_NAME"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag"
+          {
+            scripts/changelog-section.sh "${tag#v}"
+            echo
+            echo "## Install"
+            echo
+            echo "One file for any 64-bit Linux. Nothing else to install."
+            echo
+            echo '```sh'
+            echo "curl -LO $url/oreyard-$tag-linux-x86_64.tar.gz"
+            echo "tar -xzf oreyard-$tag-linux-x86_64.tar.gz"
+            echo "install -Dm 755 oreyard-$tag-linux-x86_64/oreyard ~/.local/bin/oreyard"
+            echo '```'
+          } > notes.md
+
+      # A tag with a dash, like v0.2.0-beta.1, is published as a pre-release.
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag="$GITHUB_REF_NAME"
+          prerelease=""
+          case "$tag" in *-*) prerelease="--prerelease" ;; esac
+          gh release create "$tag" dist/* --verify-tag --title "Oreyard ${tag#v}" --notes-file notes.md $prerelease

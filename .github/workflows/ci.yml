@@ -1,10 +1,14 @@
 name: ci
 
+# Checks every change, and builds the program the way people will download it. release.yml runs
+# this same file, so what gets released is built exactly like what was tested.
+
 on:
   push:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -43,3 +47,49 @@ jobs:
 
       - name: tests
         run: cargo test --workspace --locked
+
+  # One static file: it needs nothing from the Linux it runs on, however old.
+  build:
+    name: static binary on other distributions
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: the compiler for static programs
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends musl-tools
+
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, 2026-11-04
+        with:
+          toolchain: 1.98.1
+          targets: x86_64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: musl
+          cache-on-failure: true
+
+      - name: build
+        run: cargo build --release --locked --package oreyard --target x86_64-unknown-linux-musl
+
+      - name: run it on Ubuntu 20.04, Debian, Fedora and Alpine
+        run: scripts/portable-check.sh target/x86_64-unknown-linux-musl/release/oreyard
+
+      # Named after the version when it's a release, after the commit otherwise.
+      - name: package
+        run: |
+          set -eu
+          case "$GITHUB_REF" in
+            refs/tags/v*) version="$GITHUB_REF_NAME" ;;
+            *) version="${GITHUB_SHA:0:7}" ;;
+          esac
+          scripts/package.sh target/x86_64-unknown-linux-musl/release/oreyard "$version" dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oreyard-linux-x86_64
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

@@ -19,7 +19,10 @@ own PC, is built on it.
 
 ## Install
 
-You need [Rust](https://rustup.rs) to build Oreyard.
+Download the newest version from [Releases](https://github.com/oreyard/oreyard/releases): one file for
+any 64-bit Linux, with nothing else to install. Each release says how.
+
+To build it yourself instead, you need [Rust](https://rustup.rs):
 
 ```sh
 git clone https://github.com/oreyard/oreyard.git
