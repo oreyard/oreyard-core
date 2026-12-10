@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
 
+use chrono::{Days, Local, NaiveDate, NaiveTime, TimeZone};
 use serde::{Deserialize, Serialize};
 
 use crate::Oreyard;
@@ -17,6 +18,8 @@ use crate::players::{PlayerEvent, has_played};
 const ACTIVITY_FILE: &str = "oreyard-activity.json";
 /// The feed keeps this many newest items; older ones are dropped.
 const FEED_KEPT: usize = 300;
+/// Each player's play time is kept day by day for this many of their newest days.
+const DAYS_KEPT: usize = 60;
 
 /// Seconds since 1970 (Unix time), the way times are kept here.
 pub type Timestamp = i64;
@@ -28,6 +31,21 @@ pub struct PlayerRecord {
     pub last_seen: Timestamp,
     /// Time played in all, in seconds, counting finished visits.
     pub play_secs: u64,
+    /// The same, day by day (local time), for the newest days.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub days: BTreeMap<NaiveDate, u64>,
+}
+
+impl PlayerRecord {
+    /// Adds the time from `start` to `end` to the days it was on.
+    fn add_to_days(&mut self, start: Timestamp, end: Timestamp) {
+        for (day, secs) in split_by_day(start, end) {
+            *self.days.entry(day).or_default() += secs;
+        }
+        while self.days.len() > DAYS_KEPT {
+            self.days.pop_first();
+        }
+    }
 }
 
 /// One line of the feed.
@@ -66,6 +84,68 @@ struct Stored {
     feed: Vec<FeedItem>,
 }
 
+impl Stored {
+    /// Files from before 0.1.2 have no play time per day. The feed remembers the latest joins
+    /// and leaves, so the last days can be worked out from those.
+    fn fill_in_days(&mut self) {
+        let has_days = |record: &PlayerRecord| !record.days.is_empty();
+        if self.players.values().any(has_days) {
+            return;
+        }
+        let mut joined: HashMap<&str, Timestamp> = HashMap::new();
+        for item in &self.feed {
+            match item.kind {
+                FeedKind::Joined | FeedKind::FirstJoin => {
+                    joined.insert(&item.player, item.time);
+                }
+                FeedKind::Left => {
+                    if let Some(start) = joined.remove(item.player.as_str())
+                        && let Some(record) = self.players.get_mut(&item.player)
+                    {
+                        record.add_to_days(start, item.time);
+                    }
+                }
+                FeedKind::Chat(_) => {}
+            }
+        }
+    }
+}
+
+/// Cuts the time from `start` to `end` at every midnight (local time): which days it was on,
+/// and for how many seconds each.
+fn split_by_day(start: Timestamp, end: Timestamp) -> Vec<(NaiveDate, u64)> {
+    let mut days = Vec::new();
+    let mut from = start;
+    while from < end {
+        let Some(day) = day_of(from) else { break };
+        // Where the clocks change at midnight, that day may start at 1:00 instead.
+        let next_day = day
+            .checked_add_days(Days::new(1))
+            .map(|next| next.and_time(NaiveTime::MIN))
+            .and_then(|midnight| {
+                Local.from_local_datetime(&midnight).earliest().or_else(|| {
+                    Local
+                        .from_local_datetime(&(midnight + chrono::TimeDelta::hours(1)))
+                        .earliest()
+                })
+            })
+            .map_or(end, |time| time.timestamp());
+        // Always moves on, whatever the clocks do.
+        let to = next_day.clamp(from + 1, end.max(from + 1));
+        days.push((day, u64::try_from(to - from).unwrap_or(0)));
+        from = to;
+    }
+    days
+}
+
+/// The day of a moment, in local time.
+fn day_of(time: Timestamp) -> Option<NaiveDate> {
+    Local
+        .timestamp_opt(time, 0)
+        .earliest()
+        .map(|time| time.date_naive())
+}
+
 /// A server's activity, loaded from its file and updated as its output comes in.
 #[derive(Debug)]
 pub struct Activity {
@@ -87,10 +167,11 @@ impl Oreyard {
     pub fn activity(&self, name: &str) -> Activity {
         let server_dir = self.server_dir(name);
         let path = server_dir.join(ACTIVITY_FILE);
-        let stored = fs::read_to_string(&path)
+        let mut stored: Stored = fs::read_to_string(&path)
             .ok()
             .and_then(|text| serde_json::from_str(&text).ok())
             .unwrap_or_default();
+        stored.fill_in_days();
         Activity {
             path,
             server_dir,
@@ -192,6 +273,7 @@ impl Activity {
         };
         let record = self.stored.players.entry(player.to_string()).or_default();
         record.play_secs += u64::try_from(now - since).unwrap_or(0);
+        record.add_to_days(since, now);
         record.last_seen = now;
         self.changed = true;
     }
@@ -253,6 +335,44 @@ impl Activity {
             .map(|since| u64::try_from(now - since).unwrap_or(0))
             .sum();
         finished + ongoing
+    }
+
+    /// One player's play time in all, in seconds, the visit going on now included.
+    pub fn play_secs(&self, player: &str, now: Timestamp) -> u64 {
+        let finished = self.player(player).map_or(0, |record| record.play_secs);
+        let ongoing = self.online.get(player).map_or(0, |since| now - since);
+        finished + u64::try_from(ongoing).unwrap_or(0)
+    }
+
+    /// How long a player played on each of the last `count` days, in seconds: oldest first,
+    /// today last, the visit going on now included.
+    pub fn play_secs_by_day(
+        &self,
+        player: &str,
+        count: u64,
+        now: Timestamp,
+    ) -> Vec<(NaiveDate, u64)> {
+        let Some(today) = day_of(now) else {
+            return Vec::new();
+        };
+        let ongoing = match self.online.get(player) {
+            Some(since) => split_by_day(*since, now),
+            None => Vec::new(),
+        };
+        let record = self.player(player);
+        (0..count)
+            .rev()
+            .filter_map(|back| today.checked_sub_days(Days::new(back)))
+            .map(|day| {
+                let finished = record.and_then(|record| record.days.get(&day)).copied();
+                let now_on: u64 = ongoing
+                    .iter()
+                    .filter(|(on, _)| *on == day)
+                    .map(|(_, secs)| secs)
+                    .sum();
+                (day, finished.unwrap_or(0) + now_on)
+            })
+            .collect()
     }
 
     pub fn player(&self, player: &str) -> Option<&PlayerRecord> {
@@ -351,6 +471,92 @@ mod tests {
                 FeedKind::FirstJoin
             ]
         );
+    }
+
+    /// A moment in December 2026, local time.
+    fn at(day: u32, hour: u32, minute: u32) -> Timestamp {
+        let time = NaiveDate::from_ymd_opt(2026, 12, day)
+            .unwrap()
+            .and_hms_opt(hour, minute, 0)
+            .unwrap();
+        Local.from_local_datetime(&time).unwrap().timestamp()
+    }
+
+    fn date(day: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(2026, 12, day).unwrap()
+    }
+
+    #[test]
+    fn play_time_by_day() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        oreyard.create_test_server("smp").unwrap();
+        let mut activity = oreyard.activity("smp");
+
+        // Past midnight: 30 minutes on the 8th, 15 on the 9th.
+        activity.record(&joined("Riya"), at(8, 23, 30));
+        activity.record(&PlayerEvent::Left("Riya".into()), at(9, 0, 15));
+        activity.record(&joined("Riya"), at(10, 18, 0));
+        // Two minutes into a visit that's still going on.
+        let now = at(10, 18, 2);
+        assert_eq!(
+            activity.play_secs_by_day("Riya", 4, now),
+            [
+                (date(7), 0),
+                (date(8), 1800),
+                (date(9), 900),
+                (date(10), 120)
+            ]
+        );
+        assert_eq!(activity.play_secs("Riya", now), 2820);
+        assert_eq!(activity.play_secs("Nobody", now), 0);
+
+        // It's still there after a restart.
+        activity.server_ended(now);
+        activity.save().unwrap();
+        let activity = oreyard.activity("smp");
+        assert_eq!(
+            activity.play_secs_by_day("Riya", 2, now),
+            [(date(9), 900), (date(10), 120)]
+        );
+    }
+
+    #[test]
+    fn an_older_file_gets_its_days_from_the_feed() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        let dir = oreyard.create_test_server("smp").unwrap();
+        let item = |time: Timestamp, kind: &str| {
+            format!(r#"{{"time": {time}, "player": "Riya", "kind": {{"type": "{kind}"}}}}"#)
+        };
+        let old = format!(
+            r#"{{"players": {{"Riya": {{"first_seen": 1, "last_seen": 2, "play_secs": 9000}}}},
+                "feed": [{}, {}, {}]}}"#,
+            item(at(9, 20, 0), "first_join"),
+            item(at(9, 20, 10), "left"),
+            // Never ended, because the PC lost power: it isn't counted.
+            item(at(9, 21, 0), "joined"),
+        );
+        fs::write(dir.join(ACTIVITY_FILE), old).unwrap();
+
+        let activity = oreyard.activity("smp");
+        assert_eq!(
+            activity.play_secs_by_day("Riya", 2, at(10, 12, 0)),
+            [(date(9), 600), (date(10), 0)]
+        );
+        assert_eq!(activity.play_secs("Riya", at(10, 12, 0)), 9000);
+    }
+
+    #[test]
+    fn only_the_newest_days_are_kept() {
+        let mut record = PlayerRecord::default();
+        let start = at(1, 12, 0);
+        for day in 0..(DAYS_KEPT as i64 + 5) {
+            let time = start + day * 86_400;
+            record.add_to_days(time, time + 60);
+        }
+        assert_eq!(record.days.len(), DAYS_KEPT);
+        assert_eq!(record.days.keys().next(), Some(&date(6)));
     }
 
     #[test]
