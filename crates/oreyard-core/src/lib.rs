@@ -16,6 +16,7 @@ mod run;
 mod server;
 mod system;
 mod tunnel;
+mod update;
 mod usage;
 mod world;
 
@@ -42,6 +43,7 @@ pub use run::{Console, LOCK_FILE, ServerEvent, ServerProcess, ServerState};
 pub use server::{CONFIG_FILE, Server, ServerConfig, ServerKind};
 pub use system::{MIN_MEMORY_MB, free_memory_mb, max_server_memory_mb, total_memory_mb};
 pub use tunnel::{Link, Playit, TunnelEvent, Tunnels};
+pub use update::NewVersion;
 pub use usage::{Monitor, PcUsage, ProcessUsage};
 pub use world::WorldFacts;
 

@@ -276,7 +276,7 @@ impl Catalog {
         }
     }
 
-    fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
+    pub(crate) fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
         self.agent
             .get(url)
             .call()

@@ -132,7 +132,8 @@ The code is a Cargo workspace with two crates:
 
 - `crates/oreyard-core`: the library with all the logic, shared with the desktop app: downloads and
   Java, running and stopping servers, players and the friends list, activity and chat, backups,
-  `server.properties`, the launcher's version, PC and server usage, and playit.gg tunnels.
+  `server.properties`, the launcher's version, PC and server usage, playit.gg tunnels, and newer
+  releases of Oreyard.
 - `crates/oreyard-cli`: the `oreyard` command, a thin layer over the core.
 
 ```sh
