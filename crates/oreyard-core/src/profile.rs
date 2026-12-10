@@ -16,6 +16,9 @@ struct Profile {
     /// Desktop notifications ("Riya joined"); on unless turned off.
     #[serde(skip_serializing_if = "Option::is_none")]
     notifications: Option<bool>,
+    /// Sharing anonymous numbers (see `stats.rs`), once it's been turned on or off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stats: Option<bool>,
 }
 
 impl Oreyard {
@@ -51,6 +54,21 @@ impl Oreyard {
     pub fn set_notifications(&self, on: bool) -> Result<()> {
         let mut profile = self.profile();
         profile.notifications = Some(on);
+        self.save_profile(&profile)
+    }
+
+    /// Does Oreyard share anonymous numbers (see `stats.rs`)? Unless it's been turned on or
+    /// off: yes, but not in Europe, where the law wants people asked first.
+    pub fn stats_on(&self) -> bool {
+        self.profile()
+            .stats
+            .unwrap_or_else(|| !crate::stats::in_europe())
+    }
+
+    /// Turns sharing anonymous numbers on or off.
+    pub fn set_stats(&self, on: bool) -> Result<()> {
+        let mut profile = self.profile();
+        profile.stats = Some(on);
         self.save_profile(&profile)
     }
 
