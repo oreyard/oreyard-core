@@ -26,6 +26,10 @@ const PAPER_API: &str = "https://fill.papermc.io/v3/projects/paper";
 const ADOPTIUM_API: &str = "https://api.adoptium.net/v3";
 const MOJANG_PROFILES: &str = "https://api.mojang.com/users/profiles/minecraft";
 const MOJANG_SESSIONS: &str = "https://sessionserver.mojang.com/session/minecraft/profile";
+/// TLauncher's skins, by player name: where TLauncher itself gets them.
+const TLAUNCHER_SKINS: &str = "https://auth.tlauncher.org/skin/profile/texture/login";
+/// How long a skin may take: it's only a picture.
+const SKIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// A skin is a few kB. Anything much bigger isn't one.
 const MAX_SKIN_BYTES: u64 = 1024 * 1024;
 const USER_AGENT: &str = concat!(
@@ -295,11 +299,37 @@ impl Catalog {
             Err(ureq::Error::StatusCode(404)) => return Ok(None),
             Err(e) => return Err(http_error(&url, e)),
         };
-        let Some(url) = profile.skin_url() else {
-            return Ok(None);
-        };
-        self.agent
+        match profile.skin_url() {
+            Some(url) => self.download_skin(&url).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The skin of the TLauncher player with this name, as the bytes of its PNG, or `None` if
+    /// there's no such player or they have none.
+    pub(crate) fn tlauncher_skin(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let url = format!("{TLAUNCHER_SKINS}/{name}");
+        let answer: serde_json::Value = self
+            .agent
             .get(&url)
+            .config()
+            .timeout_global(Some(SKIN_TIMEOUT))
+            .build()
+            .call()
+            .and_then(|mut response| response.body_mut().read_json())
+            .map_err(|e| http_error(&url, e))?;
+        match tlauncher_skin_url(&answer) {
+            Some(url) => self.download_skin(&url).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn download_skin(&self, url: &str) -> Result<Vec<u8>> {
+        self.agent
+            .get(url)
+            .config()
+            .timeout_global(Some(SKIN_TIMEOUT))
+            .build()
             .call()
             .and_then(|mut response| {
                 response
@@ -308,8 +338,7 @@ impl Catalog {
                     .limit(MAX_SKIN_BYTES)
                     .read_to_vec()
             })
-            .map(Some)
-            .map_err(|e| http_error(&url, e))
+            .map_err(|e| http_error(url, e))
     }
 
     pub(crate) fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
@@ -365,7 +394,7 @@ fn copy_verified(
     Ok(())
 }
 
-/// What Mojang says about an account. Its pictures are in a property, as JSON packed in base64.
+/// What Mojang says about an account. Its pictures are in a property, as JSON in base64.
 #[derive(Deserialize)]
 struct SkinProfile {
     #[serde(default)]
@@ -379,8 +408,7 @@ struct SkinProperty {
 }
 
 impl SkinProfile {
-    /// Where the account's skin is. Mojang still writes `http:`; it's fetched over `https:`,
-    /// and from Mojang's own server only.
+    /// Where the account's skin is.
     fn skin_url(&self) -> Option<String> {
         let packed = self.properties.iter().find(|p| p.name == "textures")?;
         let json = base64::prelude::BASE64_STANDARD
@@ -388,9 +416,25 @@ impl SkinProfile {
             .ok()?;
         let json: serde_json::Value = serde_json::from_slice(&json).ok()?;
         let url = json.pointer("/textures/SKIN/url")?.as_str()?;
-        let (_, path) = url.split_once("://textures.minecraft.net/")?;
-        Some(format!("https://textures.minecraft.net/{path}"))
+        https_from("textures.minecraft.net", url)
     }
+}
+
+/// Where a TLauncher player's skin is. Its answer is `{"SKIN": {"url": "http://…"}}`, or `{}`
+/// when there is none.
+fn tlauncher_skin_url(answer: &serde_json::Value) -> Option<String> {
+    let url = answer.pointer("/SKIN/url")?.as_str()?;
+    https_from("auth.tlauncher.org", url)
+}
+
+/// The same address over `https:`, if it's on that server. (Both Mojang and TLauncher still
+/// write `http:`.)
+fn https_from(host: &str, url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))?;
+    let path = rest.strip_prefix(host)?.strip_prefix('/')?;
+    Some(format!("https://{host}/{path}"))
 }
 
 /// Either hash, picked to match the checksum we have to compare against.
@@ -600,6 +644,35 @@ mod tests {
             Path::new("test"),
         );
         (result, out, seen)
+    }
+
+    #[test]
+    fn skins_come_from_where_they_should() {
+        let answer = |url: &str| serde_json::json!({ "SKIN": { "url": url } });
+        assert_eq!(
+            tlauncher_skin_url(&answer("http://auth.tlauncher.org/skin/skin_steve.png")).as_deref(),
+            Some("https://auth.tlauncher.org/skin/skin_steve.png")
+        );
+        assert_eq!(tlauncher_skin_url(&serde_json::json!({})), None);
+        for elsewhere in [
+            "http://example.com/skin.png",
+            "http://auth.tlauncher.org.example.com/skin.png",
+            "file://auth.tlauncher.org/skin.png",
+        ] {
+            assert_eq!(tlauncher_skin_url(&answer(elsewhere)), None);
+        }
+
+        let json = r#"{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/7fd9"}}}"#;
+        let profile = SkinProfile {
+            properties: vec![SkinProperty {
+                name: "textures".into(),
+                value: base64::prelude::BASE64_STANDARD.encode(json),
+            }],
+        };
+        assert_eq!(
+            profile.skin_url().as_deref(),
+            Some("https://textures.minecraft.net/texture/7fd9")
+        );
     }
 
     #[test]

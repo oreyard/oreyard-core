@@ -1,7 +1,11 @@
 //! Players' faces: the front of the head, cut out of their Minecraft skin.
 //!
-//! Only for servers in online mode. In offline mode anyone can use any name, so the account
-//! with that name may well be a stranger's, and so would its face.
+//! Where the skin comes from depends on the server:
+//! - In online mode everyone has a bought account, so it comes from Mojang, by the account's
+//!   ID. It's always the right one.
+//! - In offline mode players only have a name. TLauncher keeps its players' skins by name, so
+//!   it's asked first, and then Mojang. Nothing proves that a name is really theirs: someone
+//!   else may have an account with it, and then it's that person's face.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,6 +17,7 @@ use image::{DynamicImage, ImageFormat, RgbaImage};
 use crate::Oreyard;
 use crate::catalog::Catalog;
 use crate::error::{Error, Result};
+use crate::players::valid_player_name;
 
 /// The folder of kept faces, in Oreyard's data folder.
 const FACES_DIR: &str = "faces";
@@ -24,30 +29,51 @@ const FACE: u32 = 8;
 const PICTURE: u32 = 256;
 
 impl Oreyard {
-    /// The picture of a friend's face, if they have a bought account and the server is in
-    /// online mode. It's fetched from Mojang once a day at most, and kept in between; without
-    /// internet, the one from before does. Fetching takes a moment: don't wait for it.
+    /// The picture of a friend's face, or `None` if no skin of theirs is known. It's fetched
+    /// once a day at most, and kept in between; without internet, the one from before does.
+    /// Fetching can take seconds: don't wait for it.
     pub fn face(&self, server: &str, player: &str) -> Result<Option<PathBuf>> {
-        let offline = self.server_property(server, "online-mode").as_deref() == Some("false");
-        if offline {
+        if !valid_player_name(player) {
             return Ok(None);
         }
-        let Some(uuid) = self.friend_id(server, player).filter(|id| is_uuid(id)) else {
-            return Ok(None);
-        };
-        let path = self.root().join(FACES_DIR).join(format!("{uuid}.png"));
-        if is_fresh(&path) {
-            return Ok(Some(path));
+        let faces = self.root().join(FACES_DIR);
+        let catalog = Catalog::new();
+        if self.server_property(server, "online-mode").as_deref() == Some("false") {
+            let file = format!("name-{}.png", player.to_lowercase());
+            return kept_or_fetched(&faces.join(file), || {
+                if let Some(skin) = catalog.tlauncher_skin(player)? {
+                    return Ok(Some(skin));
+                }
+                match catalog.lookup_player(player)? {
+                    Some((_, uuid)) => catalog.player_skin(&uuid),
+                    None => Ok(None),
+                }
+            });
         }
-        match Catalog::new().player_skin(&uuid) {
-            Ok(Some(skin)) => match cut_out(&skin) {
-                Some(face) => keep(&face, &path).map(|()| Some(path)),
-                None => Ok(None),
-            },
-            Ok(None) => Ok(None),
-            Err(_) if path.is_file() => Ok(Some(path)),
-            Err(error) => Err(error),
+        match self.friend_id(server, player).filter(|id| is_uuid(id)) {
+            Some(uuid) => kept_or_fetched(&faces.join(format!("{uuid}.png")), || {
+                catalog.player_skin(&uuid)
+            }),
+            None => Ok(None),
         }
+    }
+}
+
+/// The face at `path` if it's from today, or else a new one out of the skin `fetch` gets.
+fn kept_or_fetched(
+    path: &Path,
+    fetch: impl FnOnce() -> Result<Option<Vec<u8>>>,
+) -> Result<Option<PathBuf>> {
+    if is_fresh(path) {
+        return Ok(Some(path.to_path_buf()));
+    }
+    match fetch() {
+        Ok(skin) => match skin.as_deref().and_then(cut_out) {
+            Some(face) => keep(&face, path).map(|()| Some(path.to_path_buf())),
+            None => Ok(None),
+        },
+        Err(_) if path.is_file() => Ok(Some(path.to_path_buf())),
+        Err(error) => Err(error),
     }
 }
 
@@ -69,15 +95,19 @@ fn is_fresh(path: &Path) -> bool {
 fn cut_out(skin: &[u8]) -> Option<RgbaImage> {
     let skin = image::load_from_memory_with_format(skin, ImageFormat::Png).ok()?;
     let skin = skin.to_rgba8();
-    // Skins are 64 by 64, or 64 by 32 in the old days.
-    if skin.width() != 64 || (skin.height() != 64 && skin.height() != 32) {
+    // Skins are 64 by 64, or 64 by 32 in the old days. TLauncher also has ones that are two,
+    // four or more times that.
+    let (width, height) = skin.dimensions();
+    let times = width / 64;
+    if times == 0 || width % 64 != 0 || (height != width && height * 2 != width) {
         return None;
     }
-    let mut face = imageops::crop_imm(&skin, 8, 8, FACE, FACE).to_image();
+    let side = FACE * times;
+    let mut face = imageops::crop_imm(&skin, side, side, side, side).to_image();
     // The face itself is never see-through, whatever the file says.
     face.pixels_mut().for_each(|pixel| pixel.0[3] = 255);
     // The second layer: hair, a hat, glasses. Old skins without one are solid there.
-    let hat = imageops::crop_imm(&skin, 40, 8, FACE, FACE).to_image();
+    let hat = imageops::crop_imm(&skin, 5 * side, side, side, side).to_image();
     if hat.pixels().any(|pixel| pixel.0[3] < 255) {
         imageops::overlay(&mut face, &hat, 0, 0);
     }
@@ -144,26 +174,58 @@ mod tests {
     }
 
     #[test]
+    fn a_skin_with_more_pixels() {
+        let small = image::load_from_memory(&skin(64, 4)).unwrap().to_rgba8();
+        let big = imageops::resize(&small, 256, 256, FilterType::Nearest);
+        assert_eq!(cut_out(&png(big)), cut_out(&skin(64, 4)));
+    }
+
+    #[test]
     fn other_pictures_arent_skins() {
         assert!(cut_out(b"not a picture").is_none());
         assert!(cut_out(&png(RgbaImage::new(16, 16))).is_none());
     }
 
     #[test]
-    fn offline_servers_have_no_faces() {
+    fn nobody_is_asked_about_a_stranger() {
+        // Online mode, and not on the list: their account isn't known.
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        oreyard.create_test_server("smp").unwrap();
+        assert_eq!(oreyard.face("smp", "Kabir").unwrap(), None);
+        assert_eq!(oreyard.face("smp", "../../Kabir").unwrap(), None);
+    }
+
+    #[test]
+    fn an_offline_server_keeps_faces_by_name() {
         let temp = tempfile::tempdir().unwrap();
         let oreyard = Oreyard::at(temp.path());
         let dir = oreyard.create_test_server("smp").unwrap();
         fs::write(dir.join("server.properties"), "online-mode=false\n").unwrap();
-        fs::write(
-            dir.join("whitelist.json"),
-            r#"[{"uuid": "853c80ef-3c37-49fd-aa49-938b674adae6", "name": "Riya"}]"#,
-        )
-        .unwrap();
-        assert_eq!(oreyard.face("smp", "Riya").unwrap(), None);
-        // Online, but not someone Oreyard knows the account of.
-        fs::write(dir.join("server.properties"), "online-mode=true\n").unwrap();
-        assert_eq!(oreyard.face("smp", "Kabir").unwrap(), None);
+        let path = temp.path().join(FACES_DIR).join("name-riya.png");
+        keep(&cut_out(&skin(64, 0)).unwrap(), &path).unwrap();
+        assert_eq!(oreyard.face("smp", "Riya").unwrap(), Some(path));
+    }
+
+    #[test]
+    fn an_old_face_does_when_there_is_no_internet() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("face.png");
+        let no_internet = || Err(Error::NoDataDir);
+        assert!(kept_or_fetched(&path, no_internet).is_err());
+        keep(&cut_out(&skin(64, 0)).unwrap(), &path).unwrap();
+        let yesterday = SystemTime::now() - FRESH_FOR * 2;
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .and_then(|file| file.set_modified(yesterday))
+            .unwrap();
+        assert_eq!(
+            kept_or_fetched(&path, no_internet).unwrap(),
+            Some(path.clone())
+        );
+        // With internet again, but the account has no skin anymore.
+        assert_eq!(kept_or_fetched(&path, || Ok(None)).unwrap(), None);
     }
 
     #[test]
@@ -183,8 +245,8 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "asks Mojang"]
-    fn a_real_face() {
+    #[ignore = "asks Mojang and TLauncher"]
+    fn real_faces() {
         let temp = tempfile::tempdir().unwrap();
         let oreyard = Oreyard::at(temp.path());
         let dir = oreyard.create_test_server("smp").unwrap();
@@ -193,7 +255,12 @@ mod tests {
             r#"[{"uuid": "853c80ef-3c37-49fd-aa49-938b674adae6", "name": "jeb_"}]"#,
         )
         .unwrap();
-        let path = oreyard.face("smp", "jeb_").unwrap().unwrap();
-        assert_eq!(image::open(path).unwrap().width(), PICTURE);
+        let mojang = oreyard.face("smp", "jeb_").unwrap().unwrap();
+        assert_eq!(image::open(mojang).unwrap().width(), PICTURE);
+
+        fs::write(dir.join("server.properties"), "online-mode=false\n").unwrap();
+        let tlauncher = oreyard.face("smp", "Steve").unwrap().unwrap();
+        assert_eq!(image::open(tlauncher).unwrap().width(), PICTURE);
+        assert_eq!(oreyard.face("smp", "zzq_no_such_91").unwrap(), None);
     }
 }
