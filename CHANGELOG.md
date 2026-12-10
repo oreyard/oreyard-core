@@ -5,6 +5,8 @@ style.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-10
+
 ### Added
 
 - Windows: the core, and the `oreyard` command, now work there too.
