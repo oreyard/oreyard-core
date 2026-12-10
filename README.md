@@ -11,22 +11,22 @@ Oreyard sets up a Paper or Vanilla server with one command: it downloads the ser
 gets the right Java for it, so you never install Java by hand. Then it runs the server with its live
 console and stops it safely, and it backs up and restores your worlds.
 
-This repository is the core of the [Oreyard](https://github.com/oreyard) ecosystem, written in Rust.
-[Oreyard Desktop](https://github.com/oreyard/oreyard-desktop), the app for running a server on your
-own PC, is built on it.
+This repository is Oreyard Core: the part of [Oreyard](https://github.com/oreyard/oreyard) that does
+the work, and the `oreyard` command, written in Rust. Looking for the app, with windows and buttons?
+[Get Oreyard](https://github.com/oreyard/oreyard).
 
 > **Status: early.** For Linux and Windows, Java Edition only (Paper and Vanilla).
 
 ## Install
 
-Download the newest version from [Releases](https://github.com/oreyard/oreyard/releases): one file for
+Download the newest version from [Releases](https://github.com/oreyard/oreyard-core/releases): one file for
 64-bit Linux or Windows, with nothing else to install. Each release says how.
 
 To build it yourself instead, you need [Rust](https://rustup.rs):
 
 ```sh
-git clone https://github.com/oreyard/oreyard.git
-cd oreyard
+git clone https://github.com/oreyard/oreyard-core.git
+cd oreyard-core
 cargo install --path crates/oreyard-cli
 ```
 
@@ -113,8 +113,8 @@ whitelist add <name>
 ├── servers/<name>/   the server's files, plus oreyard.toml (type, version, memory, Java)
 ├── backups/<name>/   dated backups
 ├── java/<version>/   Java that Oreyard downloaded itself
-├── playit/           Oreyard Desktop's playit.gg key and addresses
-└── profile.toml      Oreyard Desktop's settings (your Minecraft name, notifications)
+├── playit/           the app's playit.gg key and addresses
+└── profile.toml      the app's settings (your Minecraft name, notifications)
 ```
 
 On Windows, the folder is `%LOCALAPPDATA%\oreyard`.

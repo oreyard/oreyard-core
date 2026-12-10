@@ -103,7 +103,7 @@ mod tests {
     #[test]
     #[ignore]
     fn github_answers() {
-        let url = "https://api.github.com/repos/oreyard/oreyard-desktop/releases";
+        let url = "https://api.github.com/repos/oreyard/oreyard/releases";
         // Nothing is newer than this, but the list has to arrive and make sense.
         let newer = Catalog::new().newer_version(url, "9999.0.0").unwrap();
         assert_eq!(newer, None);
