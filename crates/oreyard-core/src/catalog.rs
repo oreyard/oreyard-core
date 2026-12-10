@@ -28,6 +28,10 @@ const MOJANG_PROFILES: &str = "https://api.mojang.com/users/profiles/minecraft";
 const MOJANG_SESSIONS: &str = "https://sessionserver.mojang.com/session/minecraft/profile";
 /// TLauncher's skins, by player name: where TLauncher itself gets them.
 const TLAUNCHER_SKINS: &str = "https://auth.tlauncher.org/skin/profile/texture/login";
+/// The SHA-256 of the skin TLauncher gives players who haven't picked one. Showing it would
+/// make them all look the same.
+const TLAUNCHER_DEFAULT_SKIN: &str =
+    "c6caec3fb1e84c20a319354a82a7adaebedcd81e41e8a3263a3a2ec79ea841e2";
 /// How long a skin may take: it's only a picture.
 const SKIN_TIMEOUT: Duration = Duration::from_secs(20);
 /// A skin is a few kB. Anything much bigger isn't one.
@@ -306,7 +310,7 @@ impl Catalog {
     }
 
     /// The skin of the TLauncher player with this name, as the bytes of its PNG, or `None` if
-    /// there's no such player or they have none.
+    /// there's no such player or they haven't picked one.
     pub(crate) fn tlauncher_skin(&self, name: &str) -> Result<Option<Vec<u8>>> {
         let url = format!("{TLAUNCHER_SKINS}/{name}");
         let answer: serde_json::Value = self
@@ -318,10 +322,12 @@ impl Catalog {
             .call()
             .and_then(|mut response| response.body_mut().read_json())
             .map_err(|e| http_error(&url, e))?;
-        match tlauncher_skin_url(&answer) {
-            Some(url) => self.download_skin(&url).map(Some),
-            None => Ok(None),
-        }
+        let Some(url) = tlauncher_skin_url(&answer) else {
+            return Ok(None);
+        };
+        let skin = self.download_skin(&url)?;
+        let default = hex::encode(sha2::Sha256::digest(&skin)) == TLAUNCHER_DEFAULT_SKIN;
+        Ok((!default).then_some(skin))
     }
 
     fn download_skin(&self, url: &str) -> Result<Vec<u8>> {
