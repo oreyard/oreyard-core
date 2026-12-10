@@ -6,15 +6,15 @@
 
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
 use crate::error::{Error, Result};
 use crate::java::Java;
+use crate::platform;
 use crate::server::Server;
 use crate::{JAR_FILE, Oreyard};
 
@@ -72,7 +72,12 @@ impl Oreyard {
         let mut lock = Lock::claim(&dir, &server.name)?;
 
         let memory = format!("{}M", server.config.memory_mb);
-        let mut child = Command::new(&java.path)
+        let mut command = platform::command(&java.path);
+        // Ctrl+C in the terminal reaches Oreyard but not Java, so Oreyard decides how the
+        // server stops (by typing `stop`), never the terminal.
+        platform::away_from_ctrl_c(&mut command);
+        let mut child = command
+            .args(platform::JAVA_OPTIONS)
             .arg(format!("-Xms{memory}"))
             .arg(format!("-Xmx{memory}"))
             .args(["-jar", JAR_FILE, "nogui"])
@@ -80,9 +85,6 @@ impl Oreyard {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            // Its own process group: Ctrl+C in the terminal reaches Oreyard but not Java, so
-            // Oreyard decides how the server stops (by typing `stop`), never the terminal.
-            .process_group(0)
             .spawn()
             .map_err(|source| Error::Start {
                 path: java.path.clone(),
@@ -428,17 +430,15 @@ fn read_pid(path: &Path) -> Option<u32> {
 /// some unrelated program, so being alive isn't enough. It must be either the server's Java
 /// (its working folder is the server folder) or an `oreyard` that is still starting it.
 fn is_server_process(pid: u32, server_dir: &Path) -> bool {
-    let proc = PathBuf::from(format!("/proc/{pid}"));
-    if !proc.exists() {
+    let Some(program) = platform::program(pid) else {
         return false;
-    }
-    let cwd = fs::read_link(proc.join("cwd")).ok();
-    let server_dir = fs::canonicalize(server_dir).ok();
-    if cwd.is_some() && cwd == server_dir {
-        return true;
-    }
-    let exe = fs::read_link(proc.join("exe")).ok();
-    exe.is_some() && exe == fs::read_link("/proc/self/exe").ok()
+    };
+    let same = |a: Option<PathBuf>, b: Option<PathBuf>| a.is_some() && a == b;
+    let exact = |path: PathBuf| fs::canonicalize(path).ok();
+    same(
+        program.folder.and_then(exact),
+        exact(server_dir.to_path_buf()),
+    ) || same(program.file, platform::this_program())
 }
 
 #[cfg(test)]
@@ -475,12 +475,28 @@ mod tests {
 
     const DONE: &str = r#"[12:00:00] [Server thread/INFO]: Done (0.1s)! For help, type "help""#;
 
-    /// A pretend `java`: a shell script given as `body`. `$DONE` holds the line a real server
-    /// prints when it's ready.
-    fn fake_java(dir: &Path, name: &str, body: &str) -> Java {
-        let path = dir.join(name);
-        let script = format!("#!/bin/sh\nDONE='{DONE}'\n{body}\n");
-        crate::write_program(&path, &script);
+    /// A pretend `java`: a small script that acts like a server. `unix` is a shell script, in
+    /// which `$DONE` is the line a real server prints when it's ready; `windows` is the same
+    /// in PowerShell.
+    fn fake_java(dir: &Path, name: &str, unix: &str, windows: &str) -> Java {
+        #[cfg(unix)]
+        let path = {
+            let _ = windows;
+            let path = dir.join(name);
+            platform::write_program(&path, &format!("#!/bin/sh\nDONE='{DONE}'\n{unix}\n"));
+            path
+        };
+        #[cfg(windows)]
+        let path = {
+            let _ = unix;
+            let script = dir.join(format!("{name}.ps1"));
+            fs::write(&script, format!("$DONE = '{DONE}'\r\n{windows}\r\n")).unwrap();
+            let path = dir.join(format!("{name}.cmd"));
+            let run = "powershell -NoProfile -ExecutionPolicy Bypass -File";
+            let text = format!("@{run} \"{}\"\r\n", script.display());
+            fs::write(&path, text).unwrap();
+            path
+        };
         Java {
             path,
             major: 21,
@@ -498,6 +514,12 @@ while read line; do
   if [ "$line" = stop ]; then echo '[12:00:01] [Server thread/INFO]: Stopping server'; exit 0; fi
   echo "[12:00:01] [Server thread/INFO]: got $line"
 done
+exit 3"#,
+            r#"[Console]::WriteLine($DONE)
+while ($null -ne ($line = [Console]::ReadLine())) {
+  if ($line -eq 'stop') { [Console]::WriteLine('[12:00:01] [Server thread/INFO]: Stopping server'); exit 0 }
+  [Console]::WriteLine("[12:00:01] [Server thread/INFO]: got $line")
+}
 exit 3"#,
         )
     }
@@ -594,6 +616,10 @@ exit 3"#,
 echo "$DONE"
 while read line; do [ "$line" = stop ] && exit 0; done
 exit 3"#,
+            r#"$null = [Console]::ReadLine()
+[Console]::WriteLine($DONE)
+while ($null -ne ($line = [Console]::ReadLine())) { if ($line -eq 'stop') { exit 0 } }
+exit 3"#,
         );
 
         let process = oreyard.start_server(&server, &java).unwrap();
@@ -610,6 +636,7 @@ exit 3"#,
             temp.path(),
             "crash-java",
             "echo 'Exception in thread main' >&2\nexit 1",
+            "[Console]::Error.WriteLine('Exception in thread main')\nexit 1",
         );
 
         let process = oreyard.start_server(&server, &java).unwrap();

@@ -1,5 +1,7 @@
 //! Facts about this PC that settings depend on.
 
+use sysinfo::System;
+
 use crate::Oreyard;
 use crate::error::Result;
 use crate::server::CONFIG_FILE;
@@ -9,42 +11,23 @@ pub const MIN_MEMORY_MB: u32 = 1024;
 
 /// How much memory this PC has in all, in megabytes, if it can be found out.
 pub fn total_memory_mb() -> Option<u32> {
-    #[cfg(target_os = "linux")]
-    {
-        meminfo_mb("MemTotal:")
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // Windows comes with the Windows step.
-        None
-    }
-}
-
-/// One line of `/proc/meminfo`, which reads like `MemTotal:       16303428 kB`, in megabytes.
-#[cfg(target_os = "linux")]
-fn meminfo_mb(key: &str) -> Option<u32> {
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb: u64 = info
-        .lines()
-        .find_map(|line| line.strip_prefix(key))?
-        .trim()
-        .strip_suffix("kB")?
-        .trim()
-        .parse()
-        .ok()?;
-    u32::try_from(kb / 1024).ok()
+    megabytes(memory()?.total_memory())
 }
 
 /// How much of this PC's memory is free for programs right now, in megabytes.
 pub fn free_memory_mb() -> Option<u32> {
-    #[cfg(target_os = "linux")]
-    {
-        meminfo_mb("MemAvailable:")
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        None
-    }
+    megabytes(memory()?.available_memory())
+}
+
+/// The PC's memory, read now.
+fn memory() -> Option<System> {
+    let mut system = System::new().ok()?;
+    system.refresh_memory();
+    Some(system)
+}
+
+fn megabytes(bytes: u64) -> Option<u32> {
+    u32::try_from(bytes / (1024 * 1024)).ok()
 }
 
 /// The most memory it's sensible to give one server: half of the PC's memory, so Minecraft
@@ -82,7 +65,8 @@ mod tests {
 
     #[test]
     fn this_pc_has_memory() {
-        #[cfg(target_os = "linux")]
-        assert!(total_memory_mb().is_some_and(|mb| mb > 256));
+        let total = total_memory_mb().unwrap();
+        assert!(total > 256);
+        assert!(free_memory_mb().is_some_and(|free| free > 0 && free < total));
     }
 }

@@ -3,12 +3,13 @@
 use std::collections::HashSet;
 use std::env;
 use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::Oreyard;
 use crate::catalog::{Catalog, JavaDownload};
 use crate::error::{Error, Result};
+use crate::platform;
 
 /// A Java that can run a server.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +43,9 @@ pub fn java_to_install(needed: u32) -> u32 {
     }
 }
 
+/// What Java's program is called.
+const JAVA: &str = if cfg!(windows) { "java.exe" } else { "java" };
+
 impl Oreyard {
     /// The folder holding the Java versions Oreyard downloaded: `java/<major>/`.
     pub fn java_dir(&self) -> PathBuf {
@@ -61,7 +65,7 @@ impl Oreyard {
                 .java_dir()
                 .join(major.to_string())
                 .join("bin")
-                .join("java");
+                .join(JAVA);
             if path.is_file() && java_major(&path) == Some(major) {
                 return Some(Java {
                     path,
@@ -97,7 +101,7 @@ impl Oreyard {
 
         let major = download.major;
         let dest = java_dir.join(major.to_string());
-        let java_path = dest.join("bin").join("java");
+        let java_path = dest.join("bin").join(JAVA);
         // A leftover folder that doesn't hold a working Java is replaced.
         if dest.exists() && java_major(&java_path) != Some(major) {
             fs::remove_dir_all(&dest).map_err(|source| Error::Write {
@@ -107,7 +111,7 @@ impl Oreyard {
         }
 
         if !dest.exists() {
-            let archive = java_dir.join(format!(".download-{major}.tar.gz"));
+            let archive = java_dir.join(format!(".download-{major}"));
             let unpacking = java_dir.join(format!(".unpacking-{major}"));
             let result = catalog
                 .download_file(&download.url, &download.checksum, &archive, on_progress)
@@ -129,19 +133,15 @@ impl Oreyard {
     }
 }
 
-/// Unpacks a Temurin `.tar.gz` into `unpacking/`, then moves its single top folder
-/// (e.g. `jdk-25.0.5.1+2-jre/`) to `dest`. `tar` refuses entries that would land outside
-/// `unpacking/`, so a bad archive can't write anywhere else.
+/// Unpacks a Temurin download into `unpacking/`, then moves its single top folder
+/// (e.g. `jdk-25.0.5.1+2-jre/`) to `dest`.
 fn unpack_java(archive: &Path, unpacking: &Path, dest: &Path) -> Result<()> {
     let unpack_error = |source| Error::Unpack {
         path: archive.to_path_buf(),
         source,
     };
     let _ = fs::remove_dir_all(unpacking);
-    let file = File::open(archive).map_err(unpack_error)?;
-    tar::Archive::new(flate2::read::GzDecoder::new(file))
-        .unpack(unpacking)
-        .map_err(unpack_error)?;
+    extract(archive, unpacking).map_err(unpack_error)?;
 
     let mut top: Vec<PathBuf> = fs::read_dir(unpacking)
         .map_err(unpack_error)?
@@ -151,29 +151,47 @@ fn unpack_java(archive: &Path, unpacking: &Path, dest: &Path) -> Result<()> {
         1 if top[0].is_dir() => top.remove(0),
         _ => unpacking.to_path_buf(),
     };
-    fs::rename(&root, dest).map_err(|source| Error::Write {
+    platform::rename(&root, dest).map_err(|source| Error::Write {
         path: dest.to_path_buf(),
         source,
     })
 }
 
+/// Unpacks an archive: a `.tar.gz`. Entries that would land outside `into` are refused, so a
+/// bad archive can't write anywhere else.
+#[cfg(not(windows))]
+fn extract(archive: &Path, into: &Path) -> io::Result<()> {
+    tar::Archive::new(flate2::read::GzDecoder::new(File::open(archive)?)).unpack(into)
+}
+
+/// Unpacks an archive: a `.zip`, on Windows. Entries that would land outside `into` are
+/// refused, so a bad archive can't write anywhere else.
+#[cfg(windows)]
+fn extract(archive: &Path, into: &Path) -> io::Result<()> {
+    zip::ZipArchive::new(File::open(archive)?)
+        .and_then(|mut zip| zip.extract(into))
+        .map_err(io::Error::other)
+}
+
 /// Every `java` program worth trying, in order: `$JAVA_HOME`, each folder on `$PATH`, then
-/// the usual Linux install folder `/usr/lib/jvm/*`. The same program reached by two paths
-/// (symlinks) is listed once.
+/// the folders Java is usually installed in. The same program reached by two paths (symlinks)
+/// is listed once.
 fn system_java_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(home) = env::var_os("JAVA_HOME") {
-        candidates.push(PathBuf::from(home).join("bin").join("java"));
+        candidates.push(PathBuf::from(home).join("bin").join(JAVA));
     }
     if let Some(path) = env::var_os("PATH") {
-        candidates.extend(env::split_paths(&path).map(|dir| dir.join("java")));
+        candidates.extend(env::split_paths(&path).map(|dir| dir.join(JAVA)));
     }
-    if let Ok(entries) = fs::read_dir("/usr/lib/jvm") {
-        let mut jvms: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok().map(|e| e.path().join("bin").join("java")))
-            .collect();
-        jvms.sort();
-        candidates.extend(jvms);
+    for folder in java_folders() {
+        if let Ok(entries) = fs::read_dir(folder) {
+            let mut jvms: Vec<PathBuf> = entries
+                .filter_map(|entry| entry.ok().map(|e| e.path().join("bin").join(JAVA)))
+                .collect();
+            jvms.sort();
+            candidates.extend(jvms);
+        }
     }
 
     let mut seen = HashSet::new();
@@ -184,11 +202,40 @@ fn system_java_candidates() -> Vec<PathBuf> {
         .collect()
 }
 
+/// The folders Java is usually installed in, each version in a folder of its own.
+#[cfg(not(windows))]
+fn java_folders() -> Vec<PathBuf> {
+    vec![PathBuf::from("/usr/lib/jvm")]
+}
+
+/// The folders Java is usually installed in, each version in a folder of its own: on Windows,
+/// one for each company that makes a Java.
+#[cfg(windows)]
+fn java_folders() -> Vec<PathBuf> {
+    let Some(programs) = env::var_os("ProgramFiles") else {
+        return Vec::new();
+    };
+    [
+        "Eclipse Adoptium",
+        "Java",
+        "Microsoft",
+        "Zulu",
+        "Amazon Corretto",
+        "BellSoft",
+    ]
+    .map(|maker| PathBuf::from(&programs).join(maker))
+    .into()
+}
+
 /// Runs `java -version` and returns its major version, or `None` if it doesn't run.
 fn java_major(java: &Path) -> Option<u32> {
-    let output = Command::new(java).arg("-version").output().ok()?;
+    let output = platform::command(java).arg("-version").output().ok()?;
     // Java prints its version to stderr, not stdout.
     let text = String::from_utf8_lossy(&output.stderr);
+    // Windows still has 32-bit Javas around, which can't give a server enough memory.
+    if cfg!(windows) && !text.contains("64-Bit") {
+        return None;
+    }
     parse_java_major(&text)
 }
 
@@ -210,9 +257,11 @@ fn parse_java_major(output: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::write_program;
+    #[cfg(unix)]
+    use crate::platform::write_program;
 
     /// A pretend `java` that prints a version, like the real one does.
+    #[cfg(unix)]
     fn fake_java_script(version: &str) -> String {
         format!("#!/bin/sh\necho 'openjdk version \"{version}\" 2026-10-21' >&2\n")
     }
@@ -252,6 +301,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn finds_java_oreyard_installed() {
         let temp = tempfile::tempdir().unwrap();
@@ -266,6 +316,7 @@ mod tests {
         assert_eq!(java.source, JavaSource::Oreyard);
     }
 
+    #[cfg(unix)]
     #[test]
     fn unpacks_temurin_layout() {
         let temp = tempfile::tempdir().unwrap();
@@ -299,5 +350,31 @@ mod tests {
             })
         });
         assert_eq!(major, Some(21));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unpacks_temurin_layout() {
+        use std::io::Write;
+
+        // A small archive shaped like Temurin's: one top folder holding bin/java.exe.
+        let temp = tempfile::tempdir().unwrap();
+        let archive = temp.path().join("java.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&archive).unwrap());
+        zip.start_file(
+            "jdk-21.0.5+11-jre/bin/java.exe",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(b"a program").unwrap();
+        zip.finish().unwrap();
+
+        let dest = temp.path().join("java/21");
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        unpack_java(&archive, &temp.path().join("java/.unpacking-21"), &dest).unwrap();
+        assert_eq!(
+            fs::read_to_string(dest.join("bin").join(JAVA)).unwrap(),
+            "a program"
+        );
     }
 }

@@ -5,6 +5,10 @@ style.
 
 ## [Unreleased]
 
+### Added
+
+- Windows: the core, and the `oreyard` command, now work there too.
+
 ## [0.1.0] - 2026-12-10
 
 The first version, for Linux: the `oreyard` command, and the core that Oreyard Desktop is built on.

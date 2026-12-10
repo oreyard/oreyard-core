@@ -1,7 +1,7 @@
 //! Backups of a server's world: packing it into a dated `.tar.zst`, and putting one back.
 
 use std::fs::{self, File};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Oreyard;
 use crate::error::{Error, Result};
+use crate::platform;
 use crate::run::Lock;
 
 /// How hard zstd compresses: 1 is fastest, 19 smallest. 3 is zstd's own default.
@@ -271,7 +272,7 @@ impl Oreyard {
         }
         for world in &restored_worlds {
             let to = dir.join(world);
-            fs::rename(unpacking.join(world), &to)
+            platform::rename(&unpacking.join(world), &to)
                 .map_err(|source| Error::Write { path: to, source })?;
         }
 
@@ -326,7 +327,7 @@ impl Oreyard {
         // Written to `.part` first, so an interrupted backup never looks like a real one.
         let part = backups_dir.join(format!("{file_name}.part"));
         let result = pack(&part, dir, &worlds).and_then(|()| {
-            fs::rename(&part, &path).map_err(|source| Error::Write {
+            platform::rename(&part, &path).map_err(|source| Error::Write {
                 path: path.clone(),
                 source,
             })
@@ -408,12 +409,36 @@ fn pack(dest: &Path, server_dir: &Path, worlds: &[String]) -> Result<()> {
     // Store links as links. Following them could pull in files from outside the server.
     tar.follow_symlinks(false);
     for world in worlds {
-        tar.append_dir_all(world, server_dir.join(world))
-            .map_err(pack_error)?;
+        append_world(&mut tar, server_dir, world).map_err(pack_error)?;
     }
     // Each layer must be finished in turn: tar's end marker, then zstd's last block.
     let encoder = tar.into_inner().map_err(pack_error)?;
     encoder.finish().map_err(pack_error)?;
+    Ok(())
+}
+
+/// Adds one world folder to a backup, except its `session.lock`. Minecraft keeps that file
+/// locked while it runs (on Windows nobody else can even read it) and makes a new one at
+/// every start, so it's no part of the world.
+fn append_world<W: Write>(
+    tar: &mut tar::Builder<W>,
+    server_dir: &Path,
+    world: &str,
+) -> io::Result<()> {
+    let lock = Path::new(world).join("session.lock");
+    let mut folders = vec![PathBuf::from(world)];
+    while let Some(folder) = folders.pop() {
+        tar.append_dir(&folder, server_dir.join(&folder))?;
+        for entry in fs::read_dir(server_dir.join(&folder))? {
+            let entry = entry?;
+            let name = folder.join(entry.file_name());
+            if entry.file_type()?.is_dir() {
+                folders.push(name);
+            } else if name != lock {
+                tar.append_path_with_name(entry.path(), &name)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -462,6 +487,7 @@ mod tests {
         fs::create_dir_all(dir.join("world/region")).unwrap();
         fs::write(dir.join("world/level.dat"), "original level").unwrap();
         fs::write(dir.join("world/region/r.0.0.mca"), "original chunks").unwrap();
+        fs::write(dir.join("world/session.lock"), "in use").unwrap();
         ServerConfig {
             kind: ServerKind::Vanilla,
             version: String::from("1.20.1"),
@@ -508,6 +534,10 @@ mod tests {
         assert!(
             !dir.join("world_nether").exists(),
             "the backup had no nether"
+        );
+        assert!(
+            !dir.join("world/session.lock").exists(),
+            "no part of the world"
         );
         assert!(!dir.join(RESTORING_DIR).exists());
         assert!(!dir.join(LOCK_FILE).exists());

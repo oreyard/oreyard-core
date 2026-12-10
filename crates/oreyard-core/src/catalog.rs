@@ -17,6 +17,7 @@ use serde::Deserialize;
 use sha1::Digest;
 
 use crate::error::{Error, Result};
+use crate::platform;
 use crate::server::ServerKind;
 
 const MOJANG_MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
@@ -148,7 +149,7 @@ impl Catalog {
 
         let result = copy_verified(&mut body, &mut file, checksum, on_progress, url, &part)
             .and_then(|()| {
-                fs::rename(&part, dest).map_err(|source| Error::Write {
+                platform::rename(&part, dest).map_err(|source| Error::Write {
                     path: dest.to_path_buf(),
                     source,
                 })
@@ -166,8 +167,9 @@ impl Catalog {
             "aarch64" => "aarch64",
             other => return Err(Error::UnsupportedPlatform(other.to_string())),
         };
+        let os = if cfg!(windows) { "windows" } else { "linux" };
         let url = format!(
-            "{ADOPTIUM_API}/assets/latest/{major}/hotspot?architecture={arch}&image_type=jre&os=linux&vendor=eclipse"
+            "{ADOPTIUM_API}/assets/latest/{major}/hotspot?architecture={arch}&image_type=jre&os={os}&vendor=eclipse"
         );
         let assets: Vec<AdoptiumAsset> = self.get_json(&url)?;
         let asset = assets

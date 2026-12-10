@@ -9,6 +9,7 @@ mod icon;
 mod java;
 mod launcher;
 mod network;
+mod platform;
 mod players;
 mod profile;
 mod properties;
@@ -56,12 +57,14 @@ pub struct Oreyard {
 
 impl Oreyard {
     /// Uses `$OREYARD_HOME` if it is set (handy for trying things out),
-    /// otherwise the system's data folder: `~/.local/share/oreyard` on Linux.
+    /// otherwise the system's data folder: `~/.local/share/oreyard` on Linux, and
+    /// `%LOCALAPPDATA%\oreyard` on Windows (the folder that stays on this PC, because worlds
+    /// are too big to be synced between PCs).
     pub fn from_env() -> Result<Oreyard> {
         if let Some(home) = std::env::var_os("OREYARD_HOME") {
             return Ok(Oreyard::at(home));
         }
-        let data = dirs::data_dir().ok_or(Error::NoDataDir)?;
+        let data = dirs::data_local_dir().ok_or(Error::NoDataDir)?;
         Ok(Oreyard::at(data.join("oreyard")))
     }
 
@@ -224,7 +227,7 @@ impl Oreyard {
         // `.deleting-<name>` folder is left, which nothing mistakes for a server.
         let deleting = self.servers_dir().join(format!(".deleting-{name}"));
         let _ = fs::remove_dir_all(&deleting);
-        fs::rename(&dir, &deleting).map_err(|source| Error::Write {
+        platform::rename(&dir, &deleting).map_err(|source| Error::Write {
             path: dir.clone(),
             source,
         })?;
@@ -351,23 +354,6 @@ pub fn validate_name(name: &str) -> Result<()> {
         return invalid("it must start with a letter or digit");
     }
     Ok(())
-}
-
-/// For tests in every module: writes a small program that can be started right away.
-///
-/// A shell writes the file, not this process. Linux refuses to start a file that anything
-/// still has open for writing ("Text file busy"), and whatever this process has open is for a
-/// moment also open in every program the other tests start.
-#[cfg(test)]
-pub(crate) fn write_program(path: &Path, text: &str) {
-    fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let status = std::process::Command::new("sh")
-        .args(["-c", r#"printf %s "$2" > "$1" && chmod 755 "$1""#, "sh"])
-        .arg(path)
-        .arg(text)
-        .status()
-        .unwrap();
-    assert!(status.success());
 }
 
 /// For tests in every module: a minimal server (a Vanilla config, no world yet).
