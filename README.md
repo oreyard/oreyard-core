@@ -113,6 +113,7 @@ whitelist add <name>
 ├── servers/<name>/   the server's files, plus oreyard.toml (type, version, memory, Java)
 ├── backups/<name>/   dated backups
 ├── java/<version>/   Java that Oreyard downloaded itself
+├── faces/            players' faces, for the app
 ├── playit/           the app's playit.gg key and addresses
 └── profile.toml      the app's settings (your Minecraft name, notifications)
 ```
@@ -135,15 +136,15 @@ if there is one (`$JAVA_HOME`, your `PATH` or `/usr/lib/jvm`), and otherwise dow
 
 The code is a Cargo workspace with two crates:
 
-- `crates/oreyard-core`: the library with all the logic, shared with the desktop app: downloads and
-  Java, running and stopping servers, players and the friends list, activity and chat, backups,
-  `server.properties`, the launcher's version, PC and server usage, playit.gg tunnels, and newer
-  releases of Oreyard.
+- `crates/oreyard-core`: the library with all the logic, shared with the app: downloads and Java,
+  running and stopping servers, players and the friends list, their faces (from their Minecraft
+  skins) and play time, chat, backups, `server.properties`, the launcher's version, PC and server
+  usage, playit.gg tunnels, and newer releases of Oreyard.
 - `crates/oreyard-cli`: the `oreyard` command, a thin layer over the core.
 
 ```sh
 cargo test                                   # unit tests, offline
-cargo test -p oreyard-core -- --ignored      # also checks the live Mojang, PaperMC and Adoptium APIs
+cargo test -p oreyard-core -- --ignored      # also checks the live Mojang, TLauncher, PaperMC and Adoptium APIs
 cargo clippy --all-targets
 cargo run -p oreyard -- list                 # run without installing
 ```
