@@ -142,6 +142,15 @@ cargo clippy --all-targets
 cargo run -p oreyard -- list                 # run without installing
 ```
 
+## Licence
+
+Oreyard is free software under the [GNU General Public License](LICENSE), version 3 or (at your option)
+any later version. You can use, change and share it. If you share it, changed or not, you have to
+share its code under the same licence too. It comes with no warranty.
+
+The libraries it is built with have their own licences, listed in
+[THIRD-PARTY-LICENSES.txt](THIRD-PARTY-LICENSES.txt).
+
 ## Not affiliated with Mojang
 
 Oreyard is not an official Minecraft product and is not approved by or associated with Mojang or

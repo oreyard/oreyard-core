@@ -1,0 +1,49 @@
+# Which licences may be in what Oreyard ships (all of them fit with the GPL), for
+# packaging/third-party-licenses.py. It stops if a library comes with any other.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "BSL-1.0",
+    "bzip2-1.0.6",
+    "CC0-1.0",
+    "Unlicense",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+    "MPL-2.0",
+    "GPL-3.0-or-later",
+]
+targets = ["x86_64-unknown-linux-gnu"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# playit.gg: the licence file is in the top folder of their repository.
+[playit-agent-core.clarify]
+license = "BSD-2-Clause"
+[[playit-agent-core.clarify.files]]
+path = "../../LICENSE.txt"
+checksum = "f9d32c6b4a6055b2bfa48543d68119efc46ea4606f0d9cc973cb273dcd59be9c"
+
+[playit-api-client.clarify]
+license = "BSD-2-Clause"
+[[playit-api-client.clarify.files]]
+path = "../../LICENSE.txt"
+checksum = "f9d32c6b4a6055b2bfa48543d68119efc46ea4606f0d9cc973cb273dcd59be9c"
+
+[playit-agent-proto.clarify]
+license = "BSD-2-Clause"
+[[playit-agent-proto.clarify.files]]
+path = "../../LICENSE.txt"
+checksum = "f9d32c6b4a6055b2bfa48543d68119efc46ea4606f0d9cc973cb273dcd59be9c"
+
+[playit-common.clarify]
+license = "BSD-2-Clause"
+[[playit-common.clarify.files]]
+path = "../../LICENSE.txt"
+checksum = "f9d32c6b4a6055b2bfa48543d68119efc46ea4606f0d9cc973cb273dcd59be9c"
+
