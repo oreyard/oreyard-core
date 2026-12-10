@@ -5,6 +5,10 @@ style.
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-11
+
+For the app; the `oreyard` command works as before, and shares nothing.
+
 ### Fixed
 
 - Anonymous numbers: what's new is shared within 20 seconds, not up to 5 minutes later.
