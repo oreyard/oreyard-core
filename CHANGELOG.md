@@ -5,6 +5,12 @@ style.
 
 ## [Unreleased]
 
+For the app; the `oreyard` command works as before, and shares nothing.
+
+### Added
+
+- Anonymous numbers about how Oreyard is used, for the app to share.
+
 ## [0.1.2] - 2026-12-11
 
 For the app; the `oreyard` command works as before.
