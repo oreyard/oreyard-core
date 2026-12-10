@@ -472,7 +472,6 @@ mod tests {
     }
     use crate::java::JavaSource;
     use crate::server::{CONFIG_FILE, ServerConfig, ServerKind};
-    use std::os::unix::fs::PermissionsExt;
 
     const DONE: &str = r#"[12:00:00] [Server thread/INFO]: Done (0.1s)! For help, type "help""#;
 
@@ -481,8 +480,7 @@ mod tests {
     fn fake_java(dir: &Path, name: &str, body: &str) -> Java {
         let path = dir.join(name);
         let script = format!("#!/bin/sh\nDONE='{DONE}'\n{body}\n");
-        fs::write(&path, script).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        crate::write_program(&path, &script);
         Java {
             path,
             major: 21,

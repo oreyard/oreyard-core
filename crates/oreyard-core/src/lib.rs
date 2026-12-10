@@ -353,6 +353,23 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// For tests in every module: writes a small program that can be started right away.
+///
+/// A shell writes the file, not this process. Linux refuses to start a file that anything
+/// still has open for writing ("Text file busy"), and whatever this process has open is for a
+/// moment also open in every program the other tests start.
+#[cfg(test)]
+pub(crate) fn write_program(path: &Path, text: &str) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let status = std::process::Command::new("sh")
+        .args(["-c", r#"printf %s "$2" > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .arg(text)
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
 /// For tests in every module: a minimal server (a Vanilla config, no world yet).
 #[cfg(test)]
 impl Oreyard {

@@ -210,17 +210,11 @@ fn parse_java_major(output: &str) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
+    use crate::write_program;
 
     /// A pretend `java` that prints a version, like the real one does.
     fn fake_java_script(version: &str) -> String {
         format!("#!/bin/sh\necho 'openjdk version \"{version}\" 2026-10-21' >&2\n")
-    }
-
-    fn write_executable(path: &Path, text: &str) {
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, text).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]
@@ -263,7 +257,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let oreyard = Oreyard::at(temp.path());
         let path = oreyard.java_dir().join("17/bin/java");
-        write_executable(&path, &fake_java_script("17.0.9"));
+        write_program(&path, &fake_java_script("17.0.9"));
 
         // Minecraft 1.17 asks for Java 16; the installed 17 is the right fallback.
         let java = oreyard.find_java(16).unwrap();
@@ -278,7 +272,7 @@ mod tests {
 
         // Build a small archive shaped like Temurin's: one top folder holding bin/java.
         let source = temp.path().join("source/jdk-21.0.5+11-jre/bin/java");
-        write_executable(&source, &fake_java_script("21.0.5"));
+        write_program(&source, &fake_java_script("21.0.5"));
         let archive = temp.path().join("java.tar.gz");
         let gz = flate2::write::GzEncoder::new(
             File::create(&archive).unwrap(),
@@ -296,6 +290,14 @@ mod tests {
         fs::create_dir_all(dest.parent().unwrap()).unwrap();
         unpack_java(&archive, &temp.path().join("java/.unpacking-21"), &dest).unwrap();
 
-        assert_eq!(java_major(&dest.join("bin/java")), Some(21));
+        // Other tests may have kept the new file busy for a moment (see `write_program`).
+        let java = dest.join("bin/java");
+        let major = (0..50).find_map(|_| {
+            java_major(&java).or_else(|| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                None
+            })
+        });
+        assert_eq!(major, Some(21));
     }
 }
