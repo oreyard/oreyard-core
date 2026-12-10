@@ -164,11 +164,13 @@ impl Memory {
         }
     }
 
-    /// Part of Oreyard was used. Counts once a day.
-    fn used(&mut self, part: &str) {
-        if self.saved.used.insert(part.to_string()) {
+    /// Part of Oreyard was used. Counts once a day: gives back whether it did now.
+    fn used(&mut self, part: &str) -> bool {
+        let first = self.saved.used.insert(part.to_string());
+        if first {
             self.count(&format!("used:{part}"), 1);
         }
+        first
     }
 
     /// Is today's first report still to come?
@@ -701,22 +703,18 @@ impl Reporter {
             checked = Instant::now();
             self.server_time += passed * self.live.servers;
 
+            // Whatever's new is said at once, so the live numbers are live.
             let soon = match message {
                 Ok(Message::Count(event)) => {
                     if self.on {
                         self.memory.count(event, 1);
                         self.facts_due |= CHANGES_FACTS.contains(&event);
                     }
-                    self.on && SAID_AT_ONCE.contains(&event)
+                    self.on
                 }
-                Ok(Message::Used(part)) => {
-                    if self.on {
-                        self.memory.used(part);
-                    }
-                    false
-                }
+                Ok(Message::Used(part)) => self.on && self.memory.used(part),
                 Ok(Message::Now(live)) => {
-                    let soon = live.servers != self.live.servers;
+                    let soon = live != self.live;
                     self.live = live;
                     soon
                 }
@@ -836,9 +834,6 @@ impl Reporter {
         }
     }
 }
-
-/// What's said at once instead of in the next few minutes, so the live numbers are live.
-const SAID_AT_ONCE: [&str; 3] = ["server_started", "server_stopped", "server_crashed"];
 
 /// What may change [`facts`].
 const CHANGES_FACTS: [&str; 5] = [
