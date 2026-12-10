@@ -5,6 +5,7 @@ mod activity;
 mod backup;
 mod catalog;
 mod error;
+mod face;
 mod icon;
 mod java;
 mod launcher;

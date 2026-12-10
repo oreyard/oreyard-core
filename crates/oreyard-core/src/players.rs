@@ -282,6 +282,18 @@ impl Oreyard {
         }
     }
 
+    /// The ID of someone on the friends list, as the server's own files have it.
+    pub(crate) fn friend_id(&self, name: &str, player: &str) -> Option<String> {
+        let dir = self.server_dir(name);
+        [WHITELIST_FILE, OPS_FILE].iter().find_map(|file| {
+            read_entries(&dir.join(file))
+                .ok()?
+                .into_iter()
+                .find(|entry| entry.name.eq_ignore_ascii_case(player))
+                .map(|entry| entry.uuid)
+        })
+    }
+
     /// A player's exact name and ID, the way this server identifies them.
     fn player_id(&self, dir: &Path, player: &str) -> Result<(String, String)> {
         // Already on the list (made admin after being added): no need to look them up again.

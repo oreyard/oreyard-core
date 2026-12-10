@@ -13,6 +13,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use base64::Engine as _;
 use serde::Deserialize;
 use sha1::Digest;
 
@@ -24,6 +25,9 @@ const MOJANG_MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_ma
 const PAPER_API: &str = "https://fill.papermc.io/v3/projects/paper";
 const ADOPTIUM_API: &str = "https://api.adoptium.net/v3";
 const MOJANG_PROFILES: &str = "https://api.mojang.com/users/profiles/minecraft";
+const MOJANG_SESSIONS: &str = "https://sessionserver.mojang.com/session/minecraft/profile";
+/// A skin is a few kB. Anything much bigger isn't one.
+const MAX_SKIN_BYTES: u64 = 1024 * 1024;
 const USER_AGENT: &str = concat!(
     "oreyard/",
     env!("CARGO_PKG_VERSION"),
@@ -278,6 +282,36 @@ impl Catalog {
         }
     }
 
+    /// A player's skin, as the bytes of its PNG, or `None` if the account is gone or has none.
+    /// `uuid`: their account's ID.
+    pub(crate) fn player_skin(&self, uuid: &str) -> Result<Option<Vec<u8>>> {
+        let url = format!("{MOJANG_SESSIONS}/{}", uuid.replace('-', ""));
+        let profile: SkinProfile = match self.agent.get(&url).call() {
+            Ok(response) if response.status() == 204 => return Ok(None),
+            Ok(mut response) => response
+                .body_mut()
+                .read_json()
+                .map_err(|e| http_error(&url, e))?,
+            Err(ureq::Error::StatusCode(404)) => return Ok(None),
+            Err(e) => return Err(http_error(&url, e)),
+        };
+        let Some(url) = profile.skin_url() else {
+            return Ok(None);
+        };
+        self.agent
+            .get(&url)
+            .call()
+            .and_then(|mut response| {
+                response
+                    .body_mut()
+                    .with_config()
+                    .limit(MAX_SKIN_BYTES)
+                    .read_to_vec()
+            })
+            .map(Some)
+            .map_err(|e| http_error(&url, e))
+    }
+
     pub(crate) fn get_json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Result<T> {
         self.agent
             .get(url)
@@ -329,6 +363,34 @@ fn copy_verified(
         });
     }
     Ok(())
+}
+
+/// What Mojang says about an account. Its pictures are in a property, as JSON packed in base64.
+#[derive(Deserialize)]
+struct SkinProfile {
+    #[serde(default)]
+    properties: Vec<SkinProperty>,
+}
+
+#[derive(Deserialize)]
+struct SkinProperty {
+    name: String,
+    value: String,
+}
+
+impl SkinProfile {
+    /// Where the account's skin is. Mojang still writes `http:`; it's fetched over `https:`,
+    /// and from Mojang's own server only.
+    fn skin_url(&self) -> Option<String> {
+        let packed = self.properties.iter().find(|p| p.name == "textures")?;
+        let json = base64::prelude::BASE64_STANDARD
+            .decode(&packed.value)
+            .ok()?;
+        let json: serde_json::Value = serde_json::from_slice(&json).ok()?;
+        let url = json.pointer("/textures/SKIN/url")?.as_str()?;
+        let (_, path) = url.split_once("://textures.minecraft.net/")?;
+        Some(format!("https://textures.minecraft.net/{path}"))
+    }
 }
 
 /// Either hash, picked to match the checksum we have to compare against.
