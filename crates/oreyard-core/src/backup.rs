@@ -475,6 +475,12 @@ mod tests {
         dir
     }
 
+    /// Waits until a new file is sure to get a later time than the last one. Linux keeps files'
+    /// times in steps of a few milliseconds; backups made within one step have no order.
+    fn a_moment_later() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
     #[test]
     fn backup_and_restore_round_trip() {
         let temp = tempfile::tempdir().unwrap();
@@ -489,6 +495,7 @@ mod tests {
         fs::write(dir.join("world/level.dat"), "changed level").unwrap();
         fs::create_dir_all(dir.join("world_nether")).unwrap();
 
+        a_moment_later();
         let restored = oreyard.restore("survival", &backup.file_name).unwrap();
         assert_eq!(
             fs::read_to_string(dir.join("world/level.dat")).unwrap(),
@@ -548,11 +555,13 @@ mod tests {
             .file_name
             .trim_start_matches("old-smp-")
             .trim_end_matches(".stop.tar.zst");
+        a_moment_later();
         let restored = oreyard.restore("old-smp", date).unwrap();
         assert_eq!(restored.backup.file_name, stop.file_name);
         let safety = restored.safety_backup.unwrap();
         assert_eq!(safety.kind, BackupKind::BeforeRestore);
 
+        a_moment_later();
         let manual = oreyard.backup("old-smp").unwrap();
         assert_eq!(manual.kind, BackupKind::Manual);
 
