@@ -158,7 +158,8 @@ pub enum FriendChange {
 }
 
 impl FriendChange {
-    fn player(&self) -> Option<&str> {
+    /// Who it's about, if anyone.
+    pub fn player(&self) -> Option<&str> {
         match self {
             FriendChange::Add(player)
             | FriendChange::Remove(player)
