@@ -37,6 +37,7 @@ pub use backup::{
 pub use bring::World;
 pub use catalog::{Catalog, Checksum, JavaDownload, ServerJar};
 pub use error::{Error, Result};
+pub use face::{FIGURE, figure_beside};
 pub use icon::ICON_FILE;
 pub use java::{Java, JavaSource, java_to_install};
 pub use launcher::{GameVersion, Launcher};
