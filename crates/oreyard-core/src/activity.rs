@@ -193,7 +193,7 @@ impl Activity {
                 return false;
             }
             // Not a visit: the app offers to let them in.
-            PlayerEvent::NotOnList(_) => return false,
+            PlayerEvent::TurnedAway { .. } => return false,
             PlayerEvent::Joined(player) => {
                 let known = self.stored.players.contains_key(player)
                     || self

@@ -16,6 +16,7 @@ mod platform;
 mod players;
 mod profile;
 mod properties;
+mod reach;
 mod run;
 mod server;
 mod stats;
@@ -41,10 +42,11 @@ pub use java::{Java, JavaSource, java_to_install};
 pub use launcher::{GameVersion, Launcher};
 pub use network::{DEFAULT_PORT, local_address, with_port};
 pub use players::{
-    Friend, FriendChange, PlayerEvent, offline_uuid, player_event, valid_player_name,
+    Friend, FriendChange, PlayerEvent, TurnedAway, offline_uuid, player_event, valid_player_name,
 };
 pub use profile::server_name_for;
 pub use properties::PROPERTIES_FILE;
+pub use reach::Reach;
 pub use run::{Console, LOCK_FILE, ServerEvent, ServerProcess, ServerState};
 pub use server::{CONFIG_FILE, Server, ServerConfig, ServerKind};
 pub use stats::{Live, Stats};

@@ -70,6 +70,8 @@ impl Oreyard {
     pub fn start_server(&self, server: &Server, java: &Java) -> Result<ServerProcess> {
         let dir = self.server_dir(&server.name);
         let mut lock = Lock::claim(&dir, &server.name)?;
+        // Not worth staying off for: the server says so itself if a list can't be read.
+        let _ = self.fix_offline_ids(&server.name);
 
         let memory = format!("{}M", server.config.memory_mb);
         let mut command = platform::command(&java.path);

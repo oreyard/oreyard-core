@@ -14,6 +14,7 @@ use crate::catalog::Catalog;
 use crate::error::{Error, Result};
 use crate::properties::read_property;
 use crate::run::{Lock, log_message};
+use crate::server::ServerKind;
 
 const WHITELIST_FILE: &str = "whitelist.json";
 const OPS_FILE: &str = "ops.json";
@@ -34,8 +35,26 @@ pub enum PlayerEvent {
         player: String,
         text: String,
     },
-    /// Someone tried to join but isn't on the friends list (the whitelist).
-    NotOnList(String),
+    /// Someone tried to join and couldn't.
+    TurnedAway {
+        player: String,
+        why: TurnedAway,
+    },
+}
+
+/// Why the server didn't let someone in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnedAway {
+    /// They aren't on the friends list (the whitelist).
+    NotOnList,
+    /// Minecraft couldn't check that they bought the game.
+    NotVerified,
+    /// They left while joining. On a server that checks accounts that's nearly always their
+    /// own game giving up, because it has no account to show (TLauncher).
+    GaveUp,
+    Banned,
+    /// As many as fit are playing already.
+    Full,
 }
 
 /// Reads a line of server output, e.g. `[18:30:02 INFO]: Riya joined the game`.
@@ -70,18 +89,29 @@ pub fn player_event(line: &str) -> Option<PlayerEvent> {
         return valid_player_name(player).then(|| PlayerEvent::Left(player.to_string()));
     }
     // "Zoe (/192.168.1.9:51234) lost connection: You are not whitelisted on this server!"
-    // (older versions write "white-listed").
-    if let Some(rest) = message
-        .strip_suffix(" lost connection: You are not whitelisted on this server!")
-        .or_else(|| {
-            message.strip_suffix(" lost connection: You are not white-listed on this server!")
-        })
-    {
-        let (player, address) = rest.split_once(' ')?;
-        return (valid_player_name(player) && address.starts_with("(/") && address.ends_with(')'))
-            .then(|| PlayerEvent::NotOnList(player.to_string()));
-    }
-    None
+    // The address is only there for someone who hasn't joined yet.
+    let (who, why) = message.split_once(" lost connection: ")?;
+    let (player, address) = who.split_once(' ')?;
+    let why = match why {
+        "You are not whitelisted on this server!" | "You are not white-listed on this server!" => {
+            TurnedAway::NotOnList
+        }
+        "Failed to verify username!" => TurnedAway::NotVerified,
+        "Disconnected" => TurnedAway::GaveUp,
+        "The server is full!" => TurnedAway::Full,
+        why if why.starts_with("You are banned from this server")
+            || why.starts_with("Your IP address is banned from this server") =>
+        {
+            TurnedAway::Banned
+        }
+        _ => return None,
+    };
+    (valid_player_name(player) && address.starts_with("(/") && address.ends_with(')')).then(|| {
+        PlayerEvent::TurnedAway {
+            player: player.to_string(),
+            why,
+        }
+    })
 }
 
 /// A Minecraft name: 1 to 16 letters, digits or `_`. Checking this also means a name typed
@@ -128,7 +158,8 @@ pub enum FriendChange {
 }
 
 impl FriendChange {
-    fn player(&self) -> Option<&str> {
+    /// Who it's about, if anyone.
+    pub fn player(&self) -> Option<&str> {
         match self {
             FriendChange::Add(player)
             | FriendChange::Remove(player)
@@ -230,6 +261,9 @@ impl Oreyard {
                 self.set_server_property(name, "enforce-whitelist", "true")
             }
             FriendChange::Add(player) => {
+                if self.is_offline(name) {
+                    return list_by_name(&dir, player);
+                }
                 let path = dir.join(WHITELIST_FILE);
                 let mut whitelist = read_entries(&path)?;
                 if whitelist
@@ -247,16 +281,8 @@ impl Oreyard {
                 write_entries(&path, &whitelist)
             }
             FriendChange::Remove(player) => {
-                for file in [WHITELIST_FILE, OPS_FILE] {
-                    let path = dir.join(file);
-                    let mut entries = read_entries(&path)?;
-                    let before = entries.len();
-                    entries.retain(|e| !e.name.eq_ignore_ascii_case(player));
-                    if entries.len() != before {
-                        write_entries(&path, &entries)?;
-                    }
-                }
-                Ok(())
+                take_off(&dir.join(WHITELIST_FILE), player)?;
+                take_off(&dir.join(OPS_FILE), player)
             }
             FriendChange::SetAdmin(player, admin) => {
                 let path = dir.join(OPS_FILE);
@@ -280,6 +306,88 @@ impl Oreyard {
                 write_entries(&path, &ops)
             }
         }
+    }
+
+    /// Starts a change to the friends list of a running server: gives back the console commands
+    /// that make (or finish) it. `playing`: is that player in the game right now?
+    ///
+    /// In offline mode Oreyard writes the list itself and has the server read it again. Left
+    /// to `whitelist add`, Vanilla (seen in 26.3) puts down the ID Mojang has for the name,
+    /// while players arrive with the one made from their name: added, but still turned away.
+    pub fn change_running_friends(
+        &self,
+        name: &str,
+        change: &FriendChange,
+        playing: bool,
+    ) -> Result<Vec<String>> {
+        change.check()?;
+        let server = self.server(name)?;
+        if !self.is_offline(name) {
+            return change.commands();
+        }
+        let dir = self.server_dir(name);
+        let reload = "whitelist reload".to_string();
+        // `op` has the same trouble, but a player who's in the game can be picked by who they
+        // are instead of looked up by name.
+        let set_admin = |player: &str, admin: bool| {
+            let command = if admin { "op" } else { "deop" };
+            match server.config.kind {
+                ServerKind::Paper => Ok(format!("{command} {player}")),
+                ServerKind::Vanilla if !has_selectors(&server.config.version) => {
+                    Ok(format!("{command} {player}"))
+                }
+                ServerKind::Vanilla if playing => {
+                    Ok(format!("{command} @a[name={player},limit=1]"))
+                }
+                ServerKind::Vanilla => Err(Error::AdminNotPlaying {
+                    name: player.to_string(),
+                }),
+            }
+        };
+        match change {
+            FriendChange::Add(player) => {
+                list_by_name(&dir, player)?;
+                Ok(vec![reload])
+            }
+            FriendChange::Remove(player) => {
+                // Admins get in without being on the list, so that has to go too.
+                let mut commands = Vec::new();
+                let ops = read_entries(&dir.join(OPS_FILE))?;
+                if ops.iter().any(|e| e.name.eq_ignore_ascii_case(player)) {
+                    commands.push(set_admin(player, false)?);
+                }
+                take_off(&dir.join(WHITELIST_FILE), player)?;
+                commands.push(reload);
+                Ok(commands)
+            }
+            FriendChange::SetAdmin(player, admin) => Ok(vec![set_admin(player, *admin)?]),
+            FriendChange::WhitelistOn => change.commands(),
+        }
+    }
+
+    /// Gives everyone on the lists of a stopped offline server the ID they arrive with. Wrong
+    /// ones got there through `whitelist add` or `op` in the console (see
+    /// [`Oreyard::change_running_friends`]).
+    pub(crate) fn fix_offline_ids(&self, name: &str) -> Result<()> {
+        if !self.is_offline(name) {
+            return Ok(());
+        }
+        for file in [WHITELIST_FILE, OPS_FILE] {
+            let path = self.server_dir(name).join(file);
+            let mut entries = read_entries(&path)?;
+            let mut fixed = false;
+            for entry in &mut entries {
+                let right = offline_uuid(&entry.name);
+                if entry.uuid != right {
+                    entry.uuid = right;
+                    fixed = true;
+                }
+            }
+            if fixed {
+                write_entries(&path, &entries)?;
+            }
+        }
+        Ok(())
     }
 
     /// The ID of someone on the friends list, as the server's own files have it.
@@ -313,6 +421,46 @@ impl Oreyard {
                 name: player.to_string(),
             }),
         }
+    }
+}
+
+/// Puts a player on an offline server's list, with the ID made from their name. Someone there
+/// under the same name makes way: in offline mode "riya" and "Riya" have different IDs, and
+/// only the one they really use gets them in.
+fn list_by_name(dir: &Path, player: &str) -> Result<()> {
+    let path = dir.join(WHITELIST_FILE);
+    let mut whitelist = read_entries(&path)?;
+    let uuid = offline_uuid(player);
+    if whitelist.iter().any(|e| e.name == player && e.uuid == uuid) {
+        return Ok(());
+    }
+    whitelist.retain(|e| !e.name.eq_ignore_ascii_case(player));
+    whitelist.push(Entry {
+        uuid,
+        name: player.to_string(),
+        extra: Map::new(),
+    });
+    write_entries(&path, &whitelist)
+}
+
+/// Takes a player off one of the lists, if they're on it.
+fn take_off(path: &PathBuf, player: &str) -> Result<()> {
+    let mut entries = read_entries(path)?;
+    let before = entries.len();
+    entries.retain(|e| !e.name.eq_ignore_ascii_case(player));
+    if entries.len() != before {
+        write_entries(path, &entries)?;
+    }
+    Ok(())
+}
+
+/// Can this version's commands pick players with `@a[...]`? Since Minecraft 1.13. (`op` with
+/// a name still works before that.)
+fn has_selectors(version: &str) -> bool {
+    let mut parts = version.split('.').map(|part| part.parse().unwrap_or(0));
+    match (parts.next(), parts.next()) {
+        (Some(1), Some(minor)) => minor >= 13_u32,
+        _ => true,
     }
 }
 
@@ -381,24 +529,55 @@ mod tests {
     }
 
     #[test]
-    fn reads_someone_not_on_the_list() {
-        // Paper 26.3, and older Vanilla.
-        for line in [
-            "[22:17:16 INFO]: Zoe_Stranger (/127.0.0.1:36722) lost connection: You are not whitelisted on this server!",
-            "[22:17:16] [Server thread/INFO]: Zoe (/192.168.1.9:51234) lost connection: You are not white-listed on this server!",
+    fn knows_why_someone_was_turned_away() {
+        // All as Paper and Vanilla 26.3 (and older ones, "white-listed") wrote them.
+        use TurnedAway::*;
+        for (line, why) in [
+            (
+                "[22:17:16 INFO]: Zoe_Stranger (/127.0.0.1:36722) lost connection: You are not whitelisted on this server!",
+                NotOnList,
+            ),
+            (
+                "[22:17:16] [Server thread/INFO]: Zoe_Stranger (/192.168.1.9:51234) lost connection: You are not white-listed on this server!",
+                NotOnList,
+            ),
+            (
+                "[21:04:29] [Server thread/INFO]: Zoe_Stranger (/127.0.0.1:49578) lost connection: Failed to verify username!",
+                NotVerified,
+            ),
+            (
+                "[21:02:56 INFO]: Zoe_Stranger (/127.0.0.1:47912) lost connection: Disconnected",
+                GaveUp,
+            ),
+            (
+                "[21:03:12 INFO]: Zoe_Stranger (/127.0.0.1:47010) lost connection: The server is full!",
+                Full,
+            ),
+            (
+                "[21:02:33 INFO]: Zoe_Stranger (/127.0.0.1:56638) lost connection: You are banned from this server.",
+                Banned,
+            ),
         ] {
-            assert!(
-                matches!(player_event(line), Some(PlayerEvent::NotOnList(_))),
+            let player = "Zoe_Stranger".to_string();
+            assert_eq!(
+                player_event(line),
+                Some(PlayerEvent::TurnedAway { player, why }),
                 "{line}"
             );
         }
-        // The "Disconnecting …" line just before it isn't counted twice.
-        assert_eq!(
-            player_event(
-                "[22:17:16 INFO]: Disconnecting Zoe (/127.0.0.1:36722): You are not whitelisted on this server!"
-            ),
-            None
-        );
+        for line in [
+            // The line just before it isn't counted twice.
+            "[22:17:16 INFO]: Disconnecting Zoe (/127.0.0.1:36722): You are not whitelisted on this server!",
+            // Someone who was playing.
+            "[21:29:55] [Server thread/INFO]: Zoe lost connection: Disconnected",
+            // Someone who got in, and left while the world was being sent.
+            "[21:11:14] [Server thread/INFO]: Zoe (ec19ab1a-9b54-3aea-9df0-2bad2896c38d) lost connection: Disconnected",
+            // Nobody said who they were.
+            "[21:02:18 INFO]: /127.0.0.1:41518 lost connection: Disconnected",
+            "[21:02:18 INFO]: Zoe (/127.0.0.1:41518) lost connection: Timed out",
+        ] {
+            assert_eq!(player_event(line), None, "{line}");
+        }
     }
 
     #[test]
@@ -556,7 +735,7 @@ mod tests {
 
         // Adding again changes nothing; removing takes them off both lists.
         oreyard
-            .change_friends("smp", &FriendChange::Add("kabir".into()))
+            .change_friends("smp", &FriendChange::Add("Kabir".into()))
             .unwrap();
         assert_eq!(oreyard.friends("smp").unwrap().len(), 2);
         oreyard
@@ -574,6 +753,95 @@ mod tests {
             .change_friends("smp", &FriendChange::WhitelistOn)
             .unwrap();
         assert!(oreyard.whitelist_on("smp"));
+    }
+
+    #[test]
+    fn friends_of_a_running_offline_server_get_the_right_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        let dir = oreyard.create_test_server("smp").unwrap();
+        fs::write(dir.join("server.properties"), "online-mode=false\n").unwrap();
+        // What Vanilla 26.3 writes for `whitelist add Kabir`: in small letters, so it's another ID.
+        fs::write(
+            dir.join(WHITELIST_FILE),
+            r#"[{"uuid":"dd78ed15-a3d9-3784-af75-274af109a940","name":"kabir"}]"#,
+        )
+        .unwrap();
+        let change =
+            |change: FriendChange, playing| oreyard.change_running_friends("smp", &change, playing);
+        let whitelist = || fs::read_to_string(dir.join(WHITELIST_FILE)).unwrap();
+
+        let commands = change(FriendChange::Add("Kabir".into()), false).unwrap();
+        assert_eq!(commands, ["whitelist reload"]);
+        assert!(whitelist().contains("44eaecf0-b3c4-3ea1-ba93-21d85e74bdef"));
+        assert!(!whitelist().contains("dd78ed15"));
+        assert!(change(FriendChange::Add("Kabir\nstop".into()), false).is_err());
+
+        // Admins: only while they play, where Vanilla can't look the ID up wrongly.
+        let admin = FriendChange::SetAdmin("Kabir".into(), true);
+        assert_eq!(
+            change(admin.clone(), true).unwrap(),
+            ["op @a[name=Kabir,limit=1]"]
+        );
+        assert!(matches!(
+            change(admin, false),
+            Err(Error::AdminNotPlaying { .. })
+        ));
+
+        fs::write(dir.join(OPS_FILE), r#"[{"uuid":"x","name":"Kabir"}]"#).unwrap();
+        let remove = FriendChange::Remove("Kabir".into());
+        // Still an admin, who could come straight back: not taken off halfway.
+        assert!(change(remove.clone(), false).is_err());
+        assert!(whitelist().contains("Kabir"));
+        assert_eq!(
+            change(remove, true).unwrap(),
+            ["deop @a[name=Kabir,limit=1]", "whitelist reload"]
+        );
+        assert!(!whitelist().contains("Kabir"));
+    }
+
+    #[test]
+    fn a_running_online_server_looks_friends_up_itself() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        oreyard.create_test_server("smp").unwrap();
+        assert_eq!(
+            oreyard
+                .change_running_friends("smp", &FriendChange::Add("Kabir".into()), false)
+                .unwrap(),
+            ["whitelist add Kabir"]
+        );
+    }
+
+    #[test]
+    fn mends_the_ids_of_an_offline_server() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        let dir = oreyard.create_test_server("smp").unwrap();
+        // Mojang's Kabir, not this server's.
+        let wrong = r#"[{"uuid":"4821bad6-6bc3-44c0-9861-f9fc38e40215","name":"Kabir","level":4}]"#;
+        for file in [WHITELIST_FILE, OPS_FILE] {
+            fs::write(dir.join(file), wrong).unwrap();
+        }
+        // In online mode it's the right one.
+        oreyard.fix_offline_ids("smp").unwrap();
+        assert_eq!(fs::read_to_string(dir.join(WHITELIST_FILE)).unwrap(), wrong);
+
+        fs::write(dir.join("server.properties"), "online-mode=false\n").unwrap();
+        oreyard.fix_offline_ids("smp").unwrap();
+        for file in [WHITELIST_FILE, OPS_FILE] {
+            let text = fs::read_to_string(dir.join(file)).unwrap();
+            assert!(text.contains("44eaecf0-b3c4-3ea1-ba93-21d85e74bdef"));
+            assert!(text.contains("\"level\": 4"));
+        }
+    }
+
+    #[test]
+    fn knows_which_versions_have_selectors() {
+        assert!(!has_selectors("1.12.2"));
+        assert!(has_selectors("1.13"));
+        assert!(has_selectors("1.21.10"));
+        assert!(has_selectors("26.3"));
     }
 
     #[test]
