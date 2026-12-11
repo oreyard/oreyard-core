@@ -35,8 +35,26 @@ pub enum PlayerEvent {
         player: String,
         text: String,
     },
-    /// Someone tried to join but isn't on the friends list (the whitelist).
-    NotOnList(String),
+    /// Someone tried to join and couldn't.
+    TurnedAway {
+        player: String,
+        why: TurnedAway,
+    },
+}
+
+/// Why the server didn't let someone in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnedAway {
+    /// They aren't on the friends list (the whitelist).
+    NotOnList,
+    /// Minecraft couldn't check that they bought the game.
+    NotVerified,
+    /// They left while joining. On a server that checks accounts that's nearly always their
+    /// own game giving up, because it has no account to show (TLauncher).
+    GaveUp,
+    Banned,
+    /// As many as fit are playing already.
+    Full,
 }
 
 /// Reads a line of server output, e.g. `[18:30:02 INFO]: Riya joined the game`.
@@ -71,18 +89,29 @@ pub fn player_event(line: &str) -> Option<PlayerEvent> {
         return valid_player_name(player).then(|| PlayerEvent::Left(player.to_string()));
     }
     // "Zoe (/192.168.1.9:51234) lost connection: You are not whitelisted on this server!"
-    // (older versions write "white-listed").
-    if let Some(rest) = message
-        .strip_suffix(" lost connection: You are not whitelisted on this server!")
-        .or_else(|| {
-            message.strip_suffix(" lost connection: You are not white-listed on this server!")
-        })
-    {
-        let (player, address) = rest.split_once(' ')?;
-        return (valid_player_name(player) && address.starts_with("(/") && address.ends_with(')'))
-            .then(|| PlayerEvent::NotOnList(player.to_string()));
-    }
-    None
+    // The address is only there for someone who hasn't joined yet.
+    let (who, why) = message.split_once(" lost connection: ")?;
+    let (player, address) = who.split_once(' ')?;
+    let why = match why {
+        "You are not whitelisted on this server!" | "You are not white-listed on this server!" => {
+            TurnedAway::NotOnList
+        }
+        "Failed to verify username!" => TurnedAway::NotVerified,
+        "Disconnected" => TurnedAway::GaveUp,
+        "The server is full!" => TurnedAway::Full,
+        why if why.starts_with("You are banned from this server")
+            || why.starts_with("Your IP address is banned from this server") =>
+        {
+            TurnedAway::Banned
+        }
+        _ => return None,
+    };
+    (valid_player_name(player) && address.starts_with("(/") && address.ends_with(')')).then(|| {
+        PlayerEvent::TurnedAway {
+            player: player.to_string(),
+            why,
+        }
+    })
 }
 
 /// A Minecraft name: 1 to 16 letters, digits or `_`. Checking this also means a name typed
@@ -499,24 +528,55 @@ mod tests {
     }
 
     #[test]
-    fn reads_someone_not_on_the_list() {
-        // Paper 26.3, and older Vanilla.
-        for line in [
-            "[22:17:16 INFO]: Zoe_Stranger (/127.0.0.1:36722) lost connection: You are not whitelisted on this server!",
-            "[22:17:16] [Server thread/INFO]: Zoe (/192.168.1.9:51234) lost connection: You are not white-listed on this server!",
+    fn knows_why_someone_was_turned_away() {
+        // All as Paper and Vanilla 26.3 (and older ones, "white-listed") wrote them.
+        use TurnedAway::*;
+        for (line, why) in [
+            (
+                "[22:17:16 INFO]: Zoe_Stranger (/127.0.0.1:36722) lost connection: You are not whitelisted on this server!",
+                NotOnList,
+            ),
+            (
+                "[22:17:16] [Server thread/INFO]: Zoe_Stranger (/192.168.1.9:51234) lost connection: You are not white-listed on this server!",
+                NotOnList,
+            ),
+            (
+                "[21:04:29] [Server thread/INFO]: Zoe_Stranger (/127.0.0.1:49578) lost connection: Failed to verify username!",
+                NotVerified,
+            ),
+            (
+                "[21:02:56 INFO]: Zoe_Stranger (/127.0.0.1:47912) lost connection: Disconnected",
+                GaveUp,
+            ),
+            (
+                "[21:03:12 INFO]: Zoe_Stranger (/127.0.0.1:47010) lost connection: The server is full!",
+                Full,
+            ),
+            (
+                "[21:02:33 INFO]: Zoe_Stranger (/127.0.0.1:56638) lost connection: You are banned from this server.",
+                Banned,
+            ),
         ] {
-            assert!(
-                matches!(player_event(line), Some(PlayerEvent::NotOnList(_))),
+            let player = "Zoe_Stranger".to_string();
+            assert_eq!(
+                player_event(line),
+                Some(PlayerEvent::TurnedAway { player, why }),
                 "{line}"
             );
         }
-        // The "Disconnecting …" line just before it isn't counted twice.
-        assert_eq!(
-            player_event(
-                "[22:17:16 INFO]: Disconnecting Zoe (/127.0.0.1:36722): You are not whitelisted on this server!"
-            ),
-            None
-        );
+        for line in [
+            // The line just before it isn't counted twice.
+            "[22:17:16 INFO]: Disconnecting Zoe (/127.0.0.1:36722): You are not whitelisted on this server!",
+            // Someone who was playing.
+            "[21:29:55] [Server thread/INFO]: Zoe lost connection: Disconnected",
+            // Someone who got in, and left while the world was being sent.
+            "[21:11:14] [Server thread/INFO]: Zoe (ec19ab1a-9b54-3aea-9df0-2bad2896c38d) lost connection: Disconnected",
+            // Nobody said who they were.
+            "[21:02:18 INFO]: /127.0.0.1:41518 lost connection: Disconnected",
+            "[21:02:18 INFO]: Zoe (/127.0.0.1:41518) lost connection: Timed out",
+        ] {
+            assert_eq!(player_event(line), None, "{line}");
+        }
     }
 
     #[test]
