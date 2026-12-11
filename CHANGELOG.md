@@ -11,6 +11,7 @@ For the app; the `oreyard` command works as before.
 
 - A new server can start from a world you already have: from single player, from another server, or
   a .zip of either. In a single-player world, the owner keeps their items.
+- Why someone couldn't join, and whether friends can reach a world through its address.
 
 ### Fixed
 

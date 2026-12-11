@@ -85,7 +85,7 @@ struct Saved {
     servers: BTreeMap<String, SavedTunnel>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct SavedTunnel {
     /// playit.gg's id for the tunnel.
     id: Uuid,
@@ -93,6 +93,9 @@ struct SavedTunnel {
     port: u16,
     /// The public address, once playit.gg has given one.
     address: Option<String>,
+    /// The port behind that address. Minecraft finds it by itself; saved since Oreyard 0.1.6.
+    #[serde(default)]
+    public_port: Option<u16>,
 }
 
 impl Playit {
@@ -113,6 +116,13 @@ impl Playit {
             .servers
             .remove(server)
             .and_then(|tunnel| tunnel.address)
+    }
+
+    /// `server`'s address with the port Minecraft would otherwise look up: for programs that
+    /// can't (Oreyard's own check, and some launchers).
+    pub fn direct_address(&self, server: &str) -> Option<(String, u16)> {
+        let tunnel = self.load().servers.remove(server)?;
+        Some((tunnel.address?, tunnel.public_port?))
     }
 
     /// Every server's address, by server name.
@@ -561,8 +571,10 @@ impl<F: FnMut(TunnelEvent)> Service<F> {
         // Ready once it has an address and the agent knows the tunnel: only then do
         // connections reach the server.
         let routed = data.tunnels.iter().any(|listed| listed.id == tunnel.id);
-        let address = match &tunnel.alloc {
-            AccountTunnelAllocation::Allocated(alloc) if routed => alloc.assigned_domain.clone(),
+        let (address, public_port) = match &tunnel.alloc {
+            AccountTunnelAllocation::Allocated(alloc) if routed => {
+                (alloc.assigned_domain.clone(), alloc.port_start)
+            }
             _ => {
                 // playit.gg holds a tunnel back while another one leads to the same port.
                 let clash = account.tunnels.iter().any(|other| {
@@ -588,10 +600,9 @@ impl<F: FnMut(TunnelEvent)> Service<F> {
             id: tunnel.id,
             port,
             address: Some(address.clone()),
+            public_port: Some(public_port),
         };
-        if known.as_ref().is_none_or(|known| {
-            known.id != keep.id || known.port != port || known.address != keep.address
-        }) {
+        if known.as_ref() != Some(&keep) {
             saved.servers.insert(server.to_string(), keep);
             let _ = self.playit.save(&saved);
         }
@@ -639,6 +650,7 @@ impl<F: FnMut(TunnelEvent)> Service<F> {
                         id: id.id,
                         port,
                         address: None,
+                        public_port: None,
                     },
                 );
                 let _ = self.playit.save(&saved);
@@ -795,6 +807,7 @@ mod tests {
                 id: Uuid::nil(),
                 port: 25565,
                 address: Some("a.tun.ply.gg".into()),
+                public_port: Some(51209),
             },
         );
         saved.servers.insert(
@@ -803,12 +816,18 @@ mod tests {
                 id: Uuid::nil(),
                 port: 25566,
                 address: None,
+                public_port: None,
             },
         );
         playit.save(&saved).unwrap();
         assert_eq!(playit.address("sunny").as_deref(), Some("a.tun.ply.gg"));
         assert_eq!(playit.address("new"), None);
         assert_eq!(playit.addresses().len(), 1);
+        assert_eq!(
+            playit.direct_address("sunny"),
+            Some(("a.tun.ply.gg".into(), 51209))
+        );
+        assert_eq!(playit.direct_address("new"), None);
 
         playit.unlink().unwrap();
         assert!(!playit.is_linked());
