@@ -5,6 +5,8 @@ style.
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-11
+
 ### Security
 
 - Servers no longer run on a Java with the "java4shell" bug (CVE-2026-114938): Oreyard downloads a
