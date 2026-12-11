@@ -5,6 +5,8 @@ style.
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-12
+
 For the app; the `oreyard` command works as before.
 
 ### Added
