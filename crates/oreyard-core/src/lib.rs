@@ -9,6 +9,7 @@ mod face;
 mod icon;
 mod java;
 mod launcher;
+mod nbt;
 mod network;
 mod platform;
 mod players;
