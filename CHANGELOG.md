@@ -12,6 +12,7 @@ For the app; the `oreyard` command works as before.
 - A new server can start from a world you already have: from single player, from another server, or
   a .zip of either. In a single-player world, the owner keeps their items.
 - The theme and the motion setting the owner picked are kept in `profile.toml`.
+- Next to each face, the player's whole figure from the front, cut out of their skin.
 - Why someone couldn't join, and whether friends can reach a world through its address.
 
 ### Fixed
