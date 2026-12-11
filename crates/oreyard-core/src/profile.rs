@@ -19,6 +19,12 @@ struct Profile {
     /// Sharing anonymous numbers (see `stats.rs`), once it's been turned on or off.
     #[serde(skip_serializing_if = "Option::is_none")]
     stats: Option<bool>,
+    /// How Oreyard looks: the theme's id, like "emerald". (The app knows the themes.)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    theme: Option<String>,
+    /// Fewer moving things in the app.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    less_motion: Option<bool>,
 }
 
 impl Oreyard {
@@ -69,6 +75,30 @@ impl Oreyard {
     pub fn set_stats(&self, on: bool) -> Result<()> {
         let mut profile = self.profile();
         profile.stats = Some(on);
+        self.save_profile(&profile)
+    }
+
+    /// The theme the owner picked, if they have.
+    pub fn theme(&self) -> Option<String> {
+        self.profile().theme
+    }
+
+    /// Saves the theme the owner picked.
+    pub fn set_theme(&self, id: &str) -> Result<()> {
+        let mut profile = self.profile();
+        profile.theme = Some(id.to_string());
+        self.save_profile(&profile)
+    }
+
+    /// Does the owner want fewer moving things? `None` until they've said so.
+    pub fn less_motion(&self) -> Option<bool> {
+        self.profile().less_motion
+    }
+
+    /// Saves whether the owner wants fewer moving things.
+    pub fn set_less_motion(&self, less: bool) -> Result<()> {
+        let mut profile = self.profile();
+        profile.less_motion = Some(less);
         self.save_profile(&profile)
     }
 
@@ -216,6 +246,12 @@ mod tests {
         assert!(!oreyard.notifications_on());
         oreyard.set_player_name("Riya").unwrap();
         assert!(!oreyard.notifications_on());
+        assert_eq!((oreyard.theme(), oreyard.less_motion()), (None, None));
+        oreyard.set_theme("copper").unwrap();
+        oreyard.set_less_motion(true).unwrap();
+        assert_eq!(oreyard.theme().as_deref(), Some("copper"));
+        assert_eq!(oreyard.less_motion(), Some(true));
+        assert_eq!(oreyard.player_name().as_deref(), Some("Riya"));
     }
 
     #[test]
