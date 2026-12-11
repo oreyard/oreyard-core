@@ -5,6 +5,13 @@ style.
 
 ## [Unreleased]
 
+For the app; the `oreyard` command works as before.
+
+### Added
+
+- A new server can start from a world you already have: from single player, from another server, or
+  a .zip of either. In a single-player world, the owner keeps their items.
+
 ## [0.1.5] - 2026-12-11
 
 ### Security
