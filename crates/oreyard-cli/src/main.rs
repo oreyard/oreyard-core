@@ -11,7 +11,7 @@ use dialoguer::{Confirm, Input, Select};
 use indicatif::{ProgressBar, ProgressStyle};
 use oreyard_core::{
     BackupKind, Catalog, Java, JavaSource, NewServerOptions, Oreyard, PlayerEvent, Server,
-    ServerEvent, ServerKind, ServerState, java_to_install, player_event,
+    ServerEvent, ServerKind, ServerState, player_event,
 };
 
 /// Prints a line, like `println!`, but never crashes when nobody reads the output any more.
@@ -571,28 +571,27 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
-/// Finds a Java that can run a server needing Java `needed`, downloading Temurin if none is
-/// on this computer.
+/// Finds a Java that can run a server needing Java `needed`, downloading Temurin if there's no
+/// safe one on this computer.
 fn ensure_java(oreyard: &Oreyard, catalog: &Catalog, needed: u32) -> Result<Java> {
-    if let Some(java) = with_spinner(&format!("Looking for Java {needed}"), || {
-        Ok(oreyard.find_java(needed))
-    })? {
-        return Ok(java);
-    }
-
-    let major = java_to_install(needed);
-    let download = with_spinner(&format!("Finding Java {major} (Eclipse Temurin)"), || {
-        catalog.find_java(major)
-    })?;
-    let bar = download_bar(download.size, &format!("Java {major}"))?;
-    let java = oreyard.install_java(&download, catalog, |bytes| {
-        bar.set_position(bytes);
-        if bytes == download.size {
-            bar.set_message(format!("Java {major}, unpacking"));
-        }
+    let looking = spinner(&format!("Looking for Java {needed}"));
+    let java = oreyard.java_for(needed, |major| {
+        looking.finish_and_clear();
+        let download = with_spinner(&format!("Finding Java {major} (Eclipse Temurin)"), || {
+            catalog.find_java(major)
+        })?;
+        let bar = download_bar(download.size, &format!("Java {major}"))?;
+        let java = oreyard.install_java(&download, catalog, |bytes| {
+            bar.set_position(bytes);
+            if bytes == download.size {
+                bar.set_message(format!("Java {major}, unpacking"));
+            }
+        });
+        bar.finish_and_clear();
+        Ok(java?)
     });
-    bar.finish_and_clear();
-    Ok(java?)
+    looking.finish_and_clear();
+    java
 }
 
 /// A progress bar for a download of `size` bytes.
@@ -672,12 +671,17 @@ fn with_spinner<T>(
     message: &str,
     work: impl FnOnce() -> oreyard_core::Result<T>,
 ) -> oreyard_core::Result<T> {
-    let spinner = ProgressBar::new_spinner();
-    spinner.set_message(format!("{message}..."));
-    spinner.enable_steady_tick(Duration::from_millis(100));
+    let spinner = spinner(message);
     let result = work();
     spinner.finish_and_clear();
     result
+}
+
+fn spinner(message: &str) -> ProgressBar {
+    let spinner = ProgressBar::new_spinner();
+    spinner.set_message(format!("{message}..."));
+    spinner.enable_steady_tick(Duration::from_millis(100));
+    spinner
 }
 
 /// Prints servers as a table whose columns fit the longest value.

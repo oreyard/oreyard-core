@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 
 use crate::error::{Error, Result};
-use crate::java::Java;
+use crate::java::{Java, WITHOUT_THE_BUG};
 use crate::platform;
 use crate::server::Server;
 use crate::{JAR_FILE, Oreyard};
@@ -78,6 +78,7 @@ impl Oreyard {
         platform::away_from_ctrl_c(&mut command);
         let mut child = command
             .args(platform::JAVA_OPTIONS)
+            .args((!java.safe).then_some(WITHOUT_THE_BUG))
             .arg(format!("-Xms{memory}"))
             .arg(format!("-Xmx{memory}"))
             .args(["-jar", JAR_FILE, "nogui"])
@@ -501,6 +502,7 @@ mod tests {
             path,
             major: 21,
             source: JavaSource::System,
+            safe: true,
         }
     }
 
@@ -561,6 +563,25 @@ exit 3"#,
                 ServerEvent::State(_) => None,
             })
             .collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unsafe_java_runs_without_its_bug() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        let server = make_server(&oreyard, "survival");
+        for safe in [true, false] {
+            let java = Java {
+                safe,
+                ..fake_java(temp.path(), "java", r#"echo "$@""#, "")
+            };
+            let process = oreyard.start_server(&server, &java).unwrap();
+            let events: Vec<ServerEvent> = process.events().collect();
+            let options = lines(&events).join(" ");
+            assert_eq!(options.contains("-XX:-UseBASE64Intrinsics"), !safe);
+            assert!(options.ends_with("-jar server.jar nogui"), "{options}");
+        }
     }
 
     #[test]

@@ -5,6 +5,11 @@ style.
 
 ## [Unreleased]
 
+### Security
+
+- Servers no longer run on a Java with the "java4shell" bug (CVE-2026-114938): Oreyard downloads a
+  safe one instead. Without internet, the old one runs with the unsafe part turned off.
+
 ## [0.1.4] - 2026-12-11
 
 For the app; the `oreyard` command works as before, and shares nothing.
