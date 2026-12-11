@@ -3,12 +3,14 @@
 
 mod activity;
 mod backup;
+mod bring;
 mod catalog;
 mod error;
 mod face;
 mod icon;
 mod java;
 mod launcher;
+mod nbt;
 mod network;
 mod platform;
 mod players;
@@ -31,6 +33,7 @@ pub use activity::{Activity, FeedItem, FeedKind, PlayerRecord, Run, Timestamp};
 pub use backup::{
     AfterStop, Backup, BackupKind, BackupRules, KeepFor, Restored, STOP_BACKUPS_ALWAYS_KEPT,
 };
+pub use bring::World;
 pub use catalog::{Catalog, Checksum, JavaDownload, ServerJar};
 pub use error::{Error, Result};
 pub use icon::ICON_FILE;

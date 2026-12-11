@@ -131,6 +131,22 @@ pub enum Error {
         source: std::io::Error,
     },
 
+    #[error("there's no Minecraft world in {}", path.display())]
+    NoWorldThere { path: PathBuf },
+
+    #[error(
+        "that's a world from Minecraft Bedrock (phones and consoles), and a Java server can't open it"
+    )]
+    BedrockWorld,
+
+    #[error(
+        "that world is from a test version of Minecraft ({version}), which Oreyard doesn't have"
+    )]
+    TestVersionWorld { version: String },
+
+    #[error("the world \"{title}\" is open in Minecraft; close it there first")]
+    WorldInUse { title: String },
+
     #[error("{} isn't a picture Oreyard can read (use a PNG or JPG)", path.display())]
     BadPicture { path: PathBuf },
 }

@@ -60,6 +60,45 @@ impl Launcher {
     }
 }
 
+/// Every folder on this PC that launchers keep single-player worlds in, each world in a
+/// folder of its own: the official launcher's and TLauncher's, and those of the launchers
+/// that give each set of mods its own worlds (Prism, Modrinth, CurseForge).
+pub(crate) fn saves_folders() -> Vec<PathBuf> {
+    let mut games = Vec::new();
+    // Folders that hold a game folder each.
+    let mut sets = Vec::new();
+    if let Some(base) = base_dir() {
+        let minecraft = base.join(".minecraft");
+        // TLauncher can keep a game folder for each version.
+        sets.push(minecraft.join("versions"));
+        games.push(minecraft);
+    }
+    if let Some(home) = dirs::home_dir() {
+        sets.push(home.join("curseforge/minecraft/Instances"));
+        if cfg!(target_os = "linux") {
+            let flatpak = home.join(".var/app");
+            games.push(flatpak.join("com.mojang.Minecraft/.minecraft"));
+            sets.push(flatpak.join("org.prismlauncher.PrismLauncher/data/PrismLauncher/instances"));
+        }
+    }
+    // `~/.local/share` on Linux, `%APPDATA%` on Windows.
+    if let Some(data) = dirs::data_dir() {
+        sets.push(data.join("PrismLauncher/instances"));
+        sets.push(data.join("ModrinthApp/profiles"));
+    }
+    for set in sets {
+        for folder in fs::read_dir(set).into_iter().flatten().flatten() {
+            let folder = folder.path();
+            games.extend([folder.join(".minecraft"), folder.join("minecraft"), folder]);
+        }
+    }
+    games
+        .into_iter()
+        .map(|game| game.join("saves"))
+        .filter(|saves| saves.is_dir())
+        .collect()
+}
+
 #[cfg(windows)]
 fn base_dir() -> Option<PathBuf> {
     // `%APPDATA%` (the "Roaming" folder).

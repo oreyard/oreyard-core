@@ -112,6 +112,38 @@ pub(crate) fn rename(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Does another program hold this file locked? (Minecraft locks `session.lock` in the world it
+/// has open.)
+#[cfg(target_os = "linux")]
+pub(crate) fn is_locked(file: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    let (Ok(meta), Ok(locks)) = (fs::metadata(file), fs::read_to_string("/proc/locks")) else {
+        return false;
+    };
+    // "1: POSIX  ADVISORY  WRITE 4242 103:02:1966081 0 EOF": which file is after the last `:`.
+    let inode = meta.ino().to_string();
+    locks.lines().any(|lock| {
+        lock.split_whitespace()
+            .any(|part| part.matches(':').count() == 2 && part.rsplit(':').next() == Some(&inode))
+    })
+}
+
+/// Does another program hold this file locked? (Minecraft locks `session.lock` in the world it
+/// has open.)
+#[cfg(windows)]
+pub(crate) fn is_locked(file: &Path) -> bool {
+    /// "The process cannot access the file because another process has locked a portion of it."
+    const ERROR_LOCK_VIOLATION: i32 = 33;
+    fs::read(file).is_err_and(|error| error.raw_os_error() == Some(ERROR_LOCK_VIOLATION))
+}
+
+/// Not known on other systems.
+#[cfg(not(any(target_os = "linux", windows)))]
+pub(crate) fn is_locked(_file: &Path) -> bool {
+    false
+}
+
 /// For tests in every module: writes a small program that can be started right away.
 ///
 /// A shell writes the file, not this process. Linux refuses to start a file that anything
