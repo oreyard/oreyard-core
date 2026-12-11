@@ -1,4 +1,5 @@
-//! Players' faces: the front of the head, cut out of their Minecraft skin.
+//! Players' faces, the front of the head, and their whole figure seen from the front, both cut
+//! out of their Minecraft skin.
 //!
 //! Where the skin comes from depends on the server:
 //! - In online mode everyone has a bought account, so it comes from Mojang, by the account's
@@ -27,6 +28,13 @@ const FRESH_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 const FACE: u32 = 8;
 /// And of the picture that's kept: big enough that its pixels stay sharp squares.
 const PICTURE: u32 = 256;
+/// A whole player seen from the front, in a skin's pixels: arms, body and legs under the head.
+pub const FIGURE: (u32, u32) = (16, 32);
+
+/// Where the figure that goes with a face is kept: next to it.
+pub fn figure_beside(face: &Path) -> PathBuf {
+    face.with_extension("figure.png")
+}
 
 impl Oreyard {
     /// The picture of a friend's face, or `None` if no skin of theirs is known. It's fetched
@@ -64,12 +72,18 @@ fn kept_or_fetched(
     path: &Path,
     fetch: impl FnOnce() -> Result<Option<Vec<u8>>>,
 ) -> Result<Option<PathBuf>> {
-    if is_fresh(path) {
+    let figure = figure_beside(path);
+    if is_fresh(path) && figure.is_file() {
         return Ok(Some(path.to_path_buf()));
     }
     match fetch() {
         Ok(skin) => match skin.as_deref().and_then(cut_out) {
-            Some(face) => keep(&face, path).map(|()| Some(path.to_path_buf())),
+            Some((face, whole)) => {
+                keep(&face, path)?;
+                // Without the figure the face still does.
+                let _ = keep(&whole, &figure);
+                Ok(Some(path.to_path_buf()))
+            }
             None => Ok(None),
         },
         Err(_) if path.is_file() => Ok(Some(path.to_path_buf())),
@@ -91,8 +105,8 @@ fn is_fresh(path: &Path) -> bool {
     })
 }
 
-/// The face in a skin, or `None` if this isn't a skin.
-fn cut_out(skin: &[u8]) -> Option<RgbaImage> {
+/// The face in a skin and the whole figure, or `None` if this isn't a skin.
+fn cut_out(skin: &[u8]) -> Option<(RgbaImage, RgbaImage)> {
     let skin = image::load_from_memory_with_format(skin, ImageFormat::Png).ok()?;
     let skin = skin.to_rgba8();
     // Skins are 64 by 64, or 64 by 32 in the old days. TLauncher also has ones that are two,
@@ -111,12 +125,56 @@ fn cut_out(skin: &[u8]) -> Option<RgbaImage> {
     if hat.pixels().any(|pixel| pixel.0[3] < 255) {
         imageops::overlay(&mut face, &hat, 0, 0);
     }
-    Some(imageops::resize(
-        &face,
-        PICTURE,
-        PICTURE,
-        FilterType::Nearest,
-    ))
+    let face = imageops::resize(&face, PICTURE, PICTURE, FilterType::Nearest);
+    let skin = match times {
+        1 => skin,
+        _ => imageops::resize(&skin, 64, height / times, FilterType::Nearest),
+    };
+    Some((face, figure(&skin)))
+}
+
+/// The whole player seen from the front, 16 by 32: the head, then the arms beside the body,
+/// then the legs, each with its second layer (a jacket, sleeves, trousers) over it. `skin` is
+/// 64 wide, and 64 or (in the old days) 32 high.
+fn figure(skin: &RgbaImage) -> RgbaImage {
+    let new_style = skin.height() == 64;
+    // Thin arms ("Alex") are 3 pixels wide; the fourth column is empty then.
+    let slim = (20..32).all(|y| skin.get_pixel(47, y).0[3] == 0);
+    let arm = if slim { 3 } else { 4 };
+    let mut figure = RgbaImage::new(FIGURE.0, FIGURE.1);
+    // (where it is in the skin, its second layer, how big, where it goes, mirrored)
+    let mut parts = vec![
+        ((8, 8), Some((40, 8)), (8, 8), (4, 0), false),
+        ((20, 20), Some((20, 36)), (8, 12), (4, 8), false),
+        ((44, 20), Some((44, 36)), (arm, 12), (4 - arm, 8), false),
+        ((4, 20), Some((4, 36)), (4, 12), (4, 20), false),
+    ];
+    if new_style {
+        parts.push(((36, 52), Some((52, 52)), (arm, 12), (12, 8), false));
+        parts.push(((20, 52), Some((4, 52)), (4, 12), (8, 20), false));
+    } else {
+        // Old skins have one arm and one leg: the other side is its mirror.
+        parts.push(((44, 20), None, (arm, 12), (12, 8), true));
+        parts.push(((4, 20), None, (4, 12), (8, 20), true));
+    }
+    for ((x, y), layer, (width, height), (to_x, to_y), mirrored) in parts {
+        let mut part = imageops::crop_imm(skin, x, y, width, height).to_image();
+        // The first layer is never see-through.
+        part.pixels_mut().for_each(|pixel| pixel.0[3] = 255);
+        // Old skins have a second layer only on the head, and some fill all of it.
+        let layer = layer.filter(|_| new_style || (x, y) == (8, 8));
+        if let Some((x, y)) = layer {
+            let over = imageops::crop_imm(skin, x, y, width, height).to_image();
+            if over.pixels().any(|pixel| pixel.0[3] < 255) {
+                imageops::overlay(&mut part, &over, 0, 0);
+            }
+        }
+        if mirrored {
+            part = imageops::flip_horizontal(&part);
+        }
+        imageops::replace(&mut figure, &part, i64::from(to_x), i64::from(to_y));
+    }
+    figure
 }
 
 /// Written to a side file and renamed, so nobody ever reads half a picture.
@@ -161,7 +219,7 @@ mod tests {
 
     #[test]
     fn a_face_with_its_hat() {
-        let face = cut_out(&skin(64, 4)).unwrap();
+        let face = cut_out(&skin(64, 4)).unwrap().0;
         assert_eq!(face.dimensions(), (PICTURE, PICTURE));
         assert_eq!(*face.get_pixel(5, 5), HAT);
         assert_eq!(*face.get_pixel(5, PICTURE - 5), SKIN);
@@ -169,7 +227,7 @@ mod tests {
 
     #[test]
     fn a_solid_hat_layer_isnt_a_hat() {
-        let face = cut_out(&skin(32, 8)).unwrap();
+        let face = cut_out(&skin(32, 8)).unwrap().0;
         assert_eq!(*face.get_pixel(5, 5), SKIN);
     }
 
@@ -178,6 +236,44 @@ mod tests {
         let small = image::load_from_memory(&skin(64, 4)).unwrap().to_rgba8();
         let big = imageops::resize(&small, 256, 256, FilterType::Nearest);
         assert_eq!(cut_out(&png(big)), cut_out(&skin(64, 4)));
+    }
+
+    #[test]
+    fn the_whole_figure() {
+        // A shirt, sleeves over the right arm, and an old skin's one arm on both sides.
+        let shirt = Rgba([10, 20, 200, 255]);
+        let sleeve = Rgba([0, 200, 0, 255]);
+        let new = png(RgbaImage::from_fn(64, 64, |x, y| match (x, y) {
+            (20..28, 20..32) => shirt,
+            (44..48, 36..48) if y < 40 => sleeve,
+            _ => Rgba([0, 0, 0, 0]),
+        }));
+        let figure = cut_out(&new).unwrap().1;
+        assert_eq!(figure.dimensions(), FIGURE);
+        assert_eq!(*figure.get_pixel(8, 12), shirt);
+        assert_eq!(*figure.get_pixel(1, 9), sleeve);
+        // Under the sleeve, the arm: there's no colour, but it isn't a hole.
+        assert_eq!(figure.get_pixel(1, 15).0[3], 255);
+
+        let arm = Rgba([200, 100, 0, 255]);
+        let old = png(RgbaImage::from_fn(64, 32, |x, y| match (x, y) {
+            (44, 20..32) => arm,
+            _ => Rgba([0, 0, 0, 255]),
+        }));
+        let figure = cut_out(&old).unwrap().1;
+        assert_eq!(*figure.get_pixel(0, 10), arm);
+        assert_eq!(*figure.get_pixel(15, 10), arm);
+    }
+
+    #[test]
+    fn a_figure_with_thin_arms() {
+        let slim = png(RgbaImage::from_fn(64, 64, |x, y| match (x, y) {
+            (44..47, 20..32) => SKIN,
+            _ => Rgba([0, 0, 0, 0]),
+        }));
+        let figure = cut_out(&slim).unwrap().1;
+        assert_eq!(figure.get_pixel(0, 10).0[3], 0);
+        assert_eq!(*figure.get_pixel(1, 10), SKIN);
     }
 
     #[test]
@@ -203,7 +299,9 @@ mod tests {
         let dir = oreyard.create_test_server("smp").unwrap();
         fs::write(dir.join("server.properties"), "online-mode=false\n").unwrap();
         let path = temp.path().join(FACES_DIR).join("name-riya.png");
-        keep(&cut_out(&skin(64, 0)).unwrap(), &path).unwrap();
+        let (face, figure) = cut_out(&skin(64, 0)).unwrap();
+        keep(&face, &path).unwrap();
+        keep(&figure, &figure_beside(&path)).unwrap();
         assert_eq!(oreyard.face("smp", "Riya").unwrap(), Some(path));
     }
 
@@ -213,7 +311,8 @@ mod tests {
         let path = temp.path().join("face.png");
         let no_internet = || Err(Error::NoDataDir);
         assert!(kept_or_fetched(&path, no_internet).is_err());
-        keep(&cut_out(&skin(64, 0)).unwrap(), &path).unwrap();
+        keep(&cut_out(&skin(64, 0)).unwrap().0, &path).unwrap();
+        keep(&cut_out(&skin(64, 0)).unwrap().1, &figure_beside(&path)).unwrap();
         let yesterday = SystemTime::now() - FRESH_FOR * 2;
         fs::File::options()
             .write(true)
@@ -240,7 +339,9 @@ mod tests {
         )
         .unwrap();
         let path = temp.path().join(FACES_DIR).join(format!("{id}.png"));
-        keep(&cut_out(&skin(64, 0)).unwrap(), &path).unwrap();
+        let (face, figure) = cut_out(&skin(64, 0)).unwrap();
+        keep(&face, &path).unwrap();
+        keep(&figure, &figure_beside(&path)).unwrap();
         assert_eq!(oreyard.face("smp", "riya").unwrap(), Some(path));
     }
 
@@ -260,7 +361,9 @@ mod tests {
 
         fs::write(dir.join("server.properties"), "online-mode=false\n").unwrap();
         let tlauncher = oreyard.face("smp", "Steve").unwrap().unwrap();
-        assert_eq!(image::open(tlauncher).unwrap().width(), PICTURE);
+        assert_eq!(image::open(&tlauncher).unwrap().width(), PICTURE);
+        let figure = image::open(figure_beside(&tlauncher)).unwrap();
+        assert_eq!((figure.width(), figure.height()), FIGURE);
         assert_eq!(oreyard.face("smp", "zzq_no_such_91").unwrap(), None);
     }
 }

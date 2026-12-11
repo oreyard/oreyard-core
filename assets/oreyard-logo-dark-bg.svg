@@ -2,10 +2,10 @@
   <title>Oreyard</title>
   <defs>
     <linearGradient id="top" x1="45" y1="56" x2="211" y2="104" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFC24B"/><stop offset="1" stop-color="#F0752B"/>
+      <stop offset="0" stop-color="#8BE35C"/><stop offset="1" stop-color="#2FA84A"/>
     </linearGradient>
-    <linearGradient id="oreL" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#FFB547"/><stop offset="1" stop-color="#E8692A"/></linearGradient>
-    <linearGradient id="oreR" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#F7A23E"/><stop offset="1" stop-color="#D45A24"/></linearGradient>
+    <linearGradient id="oreL" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#86EFAC"/><stop offset="1" stop-color="#22B357"/></linearGradient>
+    <linearGradient id="oreR" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5FDD86"/><stop offset="1" stop-color="#178A41"/></linearGradient>
   </defs>
   <g stroke-linejoin="round" stroke-width="10">
     <polygon points="45,80 128,128 128,224 45,176" fill="#505A6E" stroke="#505A6E"/>
