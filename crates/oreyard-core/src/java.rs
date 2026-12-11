@@ -18,6 +18,8 @@ pub struct Java {
     pub path: PathBuf,
     pub major: u32,
     pub source: JavaSource,
+    /// Without the security bugs that Oreyard knows of (see [`is_safe`]).
+    pub safe: bool,
 }
 
 /// Where a Java came from.
@@ -43,49 +45,82 @@ pub fn java_to_install(needed: u32) -> u32 {
     }
 }
 
+/// Does this version of Java have the fix for CVE-2026-114938 ("java4shell")? With it missing,
+/// a stranger can take over the PC through the server, on some processors. Java 16 and older
+/// never had that bug; of the rest, only the versions here were fixed.
+/// <https://adoptium.net/news/2026/11/temurin-november-2026-cspu-java4shell>
+fn is_safe(version: &[u32]) -> bool {
+    let fixed: &[u32] = match version.first() {
+        Some(17) => &[17, 0, 21, 1],
+        Some(21) => &[21, 0, 13, 1],
+        Some(25) => &[25, 0, 5, 1],
+        Some(27) => &[27, 0, 1, 1],
+        Some(major) => return *major <= 16 || *major >= 28,
+        None => return false,
+    };
+    version >= fixed
+}
+
+/// Turns off the part of Java that the bug in [`is_safe`] is in, for a Java without the fix.
+pub(crate) const WITHOUT_THE_BUG: &str = "-XX:-UseBASE64Intrinsics";
+
 /// What Java's program is called.
 const JAVA: &str = if cfg!(windows) { "java.exe" } else { "java" };
 
 impl Oreyard {
-    /// The folder holding the Java versions Oreyard downloaded: `java/<major>/`.
+    /// The folder holding the Java versions Oreyard downloaded, each in a folder of its own.
     pub fn java_dir(&self) -> PathBuf {
         self.root.join("java")
     }
 
-    /// Finds a Java for a server that needs Java `needed`: one Oreyard installed earlier, or
-    /// one already on the system.
+    /// A Java for a server that needs Java `needed`. If there's no safe one here yet, `install`
+    /// gets the version it's asked for; if that fails (no internet), an older one will do, and
+    /// [`Oreyard::start_server`] turns off the part of it that isn't safe.
+    pub fn java_for<E>(
+        &self,
+        needed: u32,
+        install: impl FnOnce(u32) -> std::result::Result<Java, E>,
+    ) -> std::result::Result<Java, E> {
+        let mut unsafe_one = None;
+        for java in self.javas(needed) {
+            if java.safe {
+                return Ok(java);
+            }
+            unsafe_one.get_or_insert(java);
+        }
+        install(java_to_install(needed)).or_else(|error| unsafe_one.ok_or(error))
+    }
+
+    /// Every Java here that can run a server needing Java `needed`, the best first: the ones
+    /// Oreyard installed, then the system's.
     ///
     /// It must be exactly that major version, or the LTS that [`java_to_install`] would pick.
     /// "Newer is fine" is not safe: old Minecraft versions break on newer Java.
-    pub fn find_java(&self, needed: u32) -> Option<Java> {
+    fn javas(&self, needed: u32) -> impl Iterator<Item = Java> {
         let wanted = [needed, java_to_install(needed)];
-
-        for major in wanted {
-            let path = self
-                .java_dir()
-                .join(major.to_string())
-                .join("bin")
-                .join(JAVA);
-            if path.is_file() && java_major(&path) == Some(major) {
-                return Some(Java {
-                    path,
-                    major,
-                    source: JavaSource::Oreyard,
-                });
-            }
-        }
-
-        system_java_candidates().into_iter().find_map(|path| {
-            let major = java_major(&path)?;
-            wanted.contains(&major).then_some(Java {
+        let check = move |path: PathBuf, source| {
+            let version = java_version(&path)?;
+            let major = version[0];
+            wanted.contains(&major).then(|| Java {
+                safe: is_safe(&version),
                 path,
                 major,
-                source: JavaSource::System,
+                source,
             })
-        })
+        };
+        let mut ours: Vec<Java> = programs_in(&self.java_dir())
+            .into_iter()
+            .filter_map(|path| check(path, JavaSource::Oreyard))
+            .collect();
+        ours.sort_by_key(|java| java.major != needed);
+        // The system's are only tried once Oreyard's own turn out not to do.
+        let system = std::iter::once_with(system_java_candidates)
+            .flatten()
+            .filter_map(move |path| check(path, JavaSource::System));
+        ours.into_iter().chain(system)
     }
 
-    /// Downloads and unpacks a Temurin Java into `java/<major>/`.
+    /// Downloads and unpacks a Temurin Java into a folder of its own in `java/`.
     /// `on_progress(bytes_so_far)` follows the download; unpacking comes after it.
     pub fn install_java(
         &self,
@@ -100,10 +135,20 @@ impl Oreyard {
         })?;
 
         let major = download.major;
-        let dest = java_dir.join(major.to_string());
+        let installed = |path: &Path| {
+            let version = java_version(path).filter(|version| version[0] == major)?;
+            Some(Java {
+                path: path.to_path_buf(),
+                major,
+                source: JavaSource::Oreyard,
+                safe: is_safe(&version),
+            })
+        };
+        // A folder for each release: an older one may be running a server right now.
+        let dest = java_dir.join(folder_name(&download.release));
         let java_path = dest.join("bin").join(JAVA);
         // A leftover folder that doesn't hold a working Java is replaced.
-        if dest.exists() && java_major(&java_path) != Some(major) {
+        if dest.exists() && installed(&java_path).is_none() {
             fs::remove_dir_all(&dest).map_err(|source| Error::Write {
                 path: dest.clone(),
                 source,
@@ -122,15 +167,66 @@ impl Oreyard {
         }
 
         // Prove it runs before calling it installed.
-        match java_major(&java_path) {
-            Some(found) if found == major => Ok(Java {
-                path: java_path,
-                major,
-                source: JavaSource::Oreyard,
-            }),
-            _ => Err(Error::JavaDoesNotRun { path: java_path }),
+        let java = installed(&java_path).ok_or(Error::JavaDoesNotRun { path: java_path })?;
+        if java.safe {
+            self.remove_unsafe_javas(major);
+        }
+        Ok(java)
+    }
+
+    /// Removes the unsafe Javas that Oreyard once installed, now that there's a safe one. Not
+    /// while a server is on: it may be using one.
+    fn remove_unsafe_javas(&self, major: u32) {
+        let Ok(servers) = self.list_servers() else {
+            return;
+        };
+        if servers
+            .iter()
+            .any(|server| self.running_pid(&server.name).is_some())
+        {
+            return;
+        }
+        for path in programs_in(&self.java_dir()) {
+            let unsafe_one = java_version(&path)
+                .is_some_and(|version| version[0] == major && !is_safe(&version));
+            // `java/<version>/bin/java`
+            if unsafe_one && let Some(folder) = path.parent().and_then(Path::parent) {
+                let _ = fs::remove_dir_all(folder);
+            }
         }
     }
+}
+
+/// The folder for a release: "jdk-25.0.5.1+2" goes into `jdk-25.0.5.1-2/`.
+fn folder_name(release: &str) -> String {
+    release
+        .chars()
+        .map(|c| match c {
+            '0'..='9' | 'a'..='z' | 'A'..='Z' | '.' | '-' => c,
+            _ => '-',
+        })
+        .collect()
+}
+
+/// The Javas in a folder that has each of them in a folder of its own, the newest first as far
+/// as their names tell.
+fn programs_in(folder: &Path) -> Vec<PathBuf> {
+    let mut programs: Vec<PathBuf> = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        // `.unpacking-25`: not finished.
+        .filter(|path| {
+            !path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with('.'))
+        })
+        .map(|path| path.join("bin").join(JAVA))
+        .filter(|path| path.is_file())
+        .collect();
+    programs.sort();
+    programs.reverse();
+    programs
 }
 
 /// Unpacks a Temurin download into `unpacking/`, then moves its single top folder
@@ -185,13 +281,7 @@ fn system_java_candidates() -> Vec<PathBuf> {
         candidates.extend(env::split_paths(&path).map(|dir| dir.join(JAVA)));
     }
     for folder in java_folders() {
-        if let Ok(entries) = fs::read_dir(folder) {
-            let mut jvms: Vec<PathBuf> = entries
-                .filter_map(|entry| entry.ok().map(|e| e.path().join("bin").join(JAVA)))
-                .collect();
-            jvms.sort();
-            candidates.extend(jvms);
-        }
+        candidates.extend(programs_in(&folder));
     }
 
     let mut seen = HashSet::new();
@@ -227,8 +317,8 @@ fn java_folders() -> Vec<PathBuf> {
     .into()
 }
 
-/// Runs `java -version` and returns its major version, or `None` if it doesn't run.
-fn java_major(java: &Path) -> Option<u32> {
+/// Runs `java -version` and returns its version, or `None` if it doesn't run.
+fn java_version(java: &Path) -> Option<Vec<u32>> {
     let output = platform::command(java).arg("-version").output().ok()?;
     // Java prints its version to stderr, not stdout.
     let text = String::from_utf8_lossy(&output.stderr);
@@ -236,22 +326,24 @@ fn java_major(java: &Path) -> Option<u32> {
     if cfg!(windows) && !text.contains("64-Bit") {
         return None;
     }
-    parse_java_major(&text)
+    parse_java_version(&text)
 }
 
-/// Reads the major version from `java -version` output, e.g. `openjdk version "21.0.5"` is 21.
-/// Java 8 and older call themselves "1.8.0_402", so a leading "1." is skipped.
-fn parse_java_major(output: &str) -> Option<u32> {
+/// Reads the version from `java -version` output: `openjdk version "21.0.5"` is 21, 0, 5. There
+/// is always at least the major version. Java 8 and older call themselves "1.8.0_402", so a
+/// leading "1." is skipped.
+fn parse_java_version(output: &str) -> Option<Vec<u32>> {
     let start = output.find("version \"")? + "version \"".len();
     let rest = &output[start..];
     let version = &rest[..rest.find('"')?];
-    let mut numbers = version.split(|c: char| !c.is_ascii_digit());
-    let first: u32 = numbers.next()?.parse().ok()?;
-    if first == 1 {
-        numbers.next()?.parse().ok()
-    } else {
-        Some(first)
+    let mut numbers: Vec<u32> = version
+        .split(|c: char| !c.is_ascii_digit())
+        .map_while(|number| number.parse().ok())
+        .collect();
+    if numbers.len() > 1 && numbers[0] == 1 {
+        numbers.remove(0);
     }
+    (!numbers.is_empty()).then_some(numbers)
 }
 
 #[cfg(test)]
@@ -268,19 +360,49 @@ mod tests {
 
     #[test]
     fn reads_java_versions() {
-        let cases = [
-            ("openjdk version \"21.0.5\" 2024-10-15", Some(21)),
-            ("openjdk version \"17.0.21.1\" 2026-11-17", Some(17)),
-            ("java version \"1.8.0_402\"", Some(8)),
-            ("openjdk version \"25-ea\" 2025-09-16", Some(25)),
+        let cases: [(&str, &[u32]); 6] = [
+            ("openjdk version \"21.0.5\" 2024-10-15", &[21, 0, 5]),
+            ("openjdk version \"17.0.21.1\" 2026-11-17", &[17, 0, 21, 1]),
+            ("java version \"1.8.0_402\"", &[8, 0, 402]),
+            ("openjdk version \"25-ea\" 2025-09-16", &[25]),
             (
                 "Picked up JAVA_TOOL_OPTIONS: -Xmx1g\nopenjdk version \"11.0.2\"",
-                Some(11),
+                &[11, 0, 2],
             ),
-            ("command not found", None),
+            ("command not found", &[]),
         ];
-        for (output, major) in cases {
-            assert_eq!(parse_java_major(output), major, "{output}");
+        for (output, version) in cases {
+            let found = parse_java_version(output).unwrap_or_default();
+            assert_eq!(found, version, "{output}");
+        }
+    }
+
+    #[test]
+    fn knows_which_java_is_safe() {
+        let safe = |version: &str| {
+            is_safe(&parse_java_version(&format!("openjdk version \"{version}\"")).unwrap())
+        };
+        for version in [
+            "1.8.0_402",
+            "11.0.2",
+            "16.0.2",
+            "17.0.21.1",
+            "17.0.22",
+            "21.0.13.1",
+            "21.0.14",
+            "25.0.5.1",
+            "25.1",
+            "27.0.1.1",
+            "28",
+            "29.0.3",
+        ] {
+            assert!(safe(version), "{version}");
+        }
+        for version in [
+            "17", "17.0.9", "17.0.21", "18.0.2", "21-ea", "21.0.13", "24.0.2", "25.0.5", "26.0.2",
+            "27",
+        ] {
+            assert!(!safe(version), "{version}");
         }
     }
 
@@ -301,19 +423,76 @@ mod tests {
         }
     }
 
+    /// No such version exists, so the PC that runs the tests doesn't have it either.
+    #[cfg(unix)]
+    const NOWHERE: u32 = 99;
+
+    /// `java/<folder>/bin/java` that says it's `version`.
+    #[cfg(unix)]
+    fn installed(oreyard: &Oreyard, folder: &str, version: &str) -> PathBuf {
+        let path = oreyard.java_dir().join(folder).join("bin/java");
+        write_program(&path, &fake_java_script(version));
+        path
+    }
+
     #[cfg(unix)]
     #[test]
     fn finds_java_oreyard_installed() {
         let temp = tempfile::tempdir().unwrap();
         let oreyard = Oreyard::at(temp.path());
-        let path = oreyard.java_dir().join("17/bin/java");
-        write_program(&path, &fake_java_script("17.0.9"));
+        installed(&oreyard, "25", "25.0.6");
+        // 0.1.4 and older called the folder just "17".
+        let path = installed(&oreyard, "17", "17.0.22");
 
         // Minecraft 1.17 asks for Java 16; the installed 17 is the right fallback.
-        let java = oreyard.find_java(16).unwrap();
+        let java = oreyard.java_for(16, |_| Err("nothing to install")).unwrap();
         assert_eq!(java.path, path);
         assert_eq!(java.major, 17);
         assert_eq!(java.source, JavaSource::Oreyard);
+        assert!(java.safe);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unsafe_java_is_the_last_resort() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        let old = installed(&oreyard, "18", "18.0.2");
+
+        // A safe one gets installed instead,
+        let new = Java {
+            path: PathBuf::from("new"),
+            major: 21,
+            source: JavaSource::Oreyard,
+            safe: true,
+        };
+        let got = oreyard.java_for(18, |major| {
+            assert_eq!(major, 21);
+            Ok::<_, &str>(new.clone())
+        });
+        // (unless the PC running this test has a safe 21 itself)
+        assert!(got.unwrap().safe);
+
+        // and without internet, the old one has to do.
+        let without = oreyard.java_for(18, |_| Err("no internet")).unwrap();
+        assert!(without.safe || without.path == old, "{without:?}");
+
+        assert_eq!(
+            oreyard.java_for(NOWHERE, |_| Err("no internet")),
+            Err("no internet")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removes_unsafe_javas_of_that_version() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        let old = installed(&oreyard, "21", "21.0.13");
+        let new = installed(&oreyard, "jdk-21.0.13.1-2", "21.0.13.1");
+        let other = installed(&oreyard, "17", "17.0.9");
+        oreyard.remove_unsafe_javas(21);
+        assert!(!old.exists() && new.exists() && other.exists());
     }
 
     #[cfg(unix)]
@@ -343,13 +522,13 @@ mod tests {
 
         // Other tests may have kept the new file busy for a moment (see `write_program`).
         let java = dest.join("bin/java");
-        let major = (0..50).find_map(|_| {
-            java_major(&java).or_else(|| {
+        let version = (0..50).find_map(|_| {
+            java_version(&java).or_else(|| {
                 std::thread::sleep(std::time::Duration::from_millis(20));
                 None
             })
         });
-        assert_eq!(major, Some(21));
+        assert_eq!(version, Some(vec![21, 0, 5]));
     }
 
     #[cfg(windows)]
