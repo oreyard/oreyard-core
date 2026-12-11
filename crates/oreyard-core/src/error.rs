@@ -113,6 +113,9 @@ pub enum Error {
     #[error("no Minecraft account is called \"{name}\"; check the spelling")]
     NoSuchPlayer { name: String },
 
+    #[error("{name} has to be playing for that, or the server has to be stopped")]
+    AdminNotPlaying { name: String },
+
     #[error("{} is not a valid player list: {source}", path.display())]
     BadPlayerFile {
         path: PathBuf,

@@ -14,6 +14,7 @@ use crate::catalog::Catalog;
 use crate::error::{Error, Result};
 use crate::properties::read_property;
 use crate::run::{Lock, log_message};
+use crate::server::ServerKind;
 
 const WHITELIST_FILE: &str = "whitelist.json";
 const OPS_FILE: &str = "ops.json";
@@ -230,6 +231,9 @@ impl Oreyard {
                 self.set_server_property(name, "enforce-whitelist", "true")
             }
             FriendChange::Add(player) => {
+                if self.is_offline(name) {
+                    return list_by_name(&dir, player);
+                }
                 let path = dir.join(WHITELIST_FILE);
                 let mut whitelist = read_entries(&path)?;
                 if whitelist
@@ -247,16 +251,8 @@ impl Oreyard {
                 write_entries(&path, &whitelist)
             }
             FriendChange::Remove(player) => {
-                for file in [WHITELIST_FILE, OPS_FILE] {
-                    let path = dir.join(file);
-                    let mut entries = read_entries(&path)?;
-                    let before = entries.len();
-                    entries.retain(|e| !e.name.eq_ignore_ascii_case(player));
-                    if entries.len() != before {
-                        write_entries(&path, &entries)?;
-                    }
-                }
-                Ok(())
+                take_off(&dir.join(WHITELIST_FILE), player)?;
+                take_off(&dir.join(OPS_FILE), player)
             }
             FriendChange::SetAdmin(player, admin) => {
                 let path = dir.join(OPS_FILE);
@@ -280,6 +276,88 @@ impl Oreyard {
                 write_entries(&path, &ops)
             }
         }
+    }
+
+    /// Starts a change to the friends list of a running server: gives back the console commands
+    /// that make (or finish) it. `playing`: is that player in the game right now?
+    ///
+    /// In offline mode Oreyard writes the list itself and has the server read it again. Left
+    /// to `whitelist add`, Vanilla (seen in 26.3) puts down the ID Mojang has for the name,
+    /// while players arrive with the one made from their name: added, but still turned away.
+    pub fn change_running_friends(
+        &self,
+        name: &str,
+        change: &FriendChange,
+        playing: bool,
+    ) -> Result<Vec<String>> {
+        change.check()?;
+        let server = self.server(name)?;
+        if !self.is_offline(name) {
+            return change.commands();
+        }
+        let dir = self.server_dir(name);
+        let reload = "whitelist reload".to_string();
+        // `op` has the same trouble, but a player who's in the game can be picked by who they
+        // are instead of looked up by name.
+        let set_admin = |player: &str, admin: bool| {
+            let command = if admin { "op" } else { "deop" };
+            match server.config.kind {
+                ServerKind::Paper => Ok(format!("{command} {player}")),
+                ServerKind::Vanilla if !has_selectors(&server.config.version) => {
+                    Ok(format!("{command} {player}"))
+                }
+                ServerKind::Vanilla if playing => {
+                    Ok(format!("{command} @a[name={player},limit=1]"))
+                }
+                ServerKind::Vanilla => Err(Error::AdminNotPlaying {
+                    name: player.to_string(),
+                }),
+            }
+        };
+        match change {
+            FriendChange::Add(player) => {
+                list_by_name(&dir, player)?;
+                Ok(vec![reload])
+            }
+            FriendChange::Remove(player) => {
+                // Admins get in without being on the list, so that has to go too.
+                let mut commands = Vec::new();
+                let ops = read_entries(&dir.join(OPS_FILE))?;
+                if ops.iter().any(|e| e.name.eq_ignore_ascii_case(player)) {
+                    commands.push(set_admin(player, false)?);
+                }
+                take_off(&dir.join(WHITELIST_FILE), player)?;
+                commands.push(reload);
+                Ok(commands)
+            }
+            FriendChange::SetAdmin(player, admin) => Ok(vec![set_admin(player, *admin)?]),
+            FriendChange::WhitelistOn => change.commands(),
+        }
+    }
+
+    /// Gives everyone on the lists of a stopped offline server the ID they arrive with. Wrong
+    /// ones got there through `whitelist add` or `op` in the console (see
+    /// [`Oreyard::change_running_friends`]).
+    pub(crate) fn fix_offline_ids(&self, name: &str) -> Result<()> {
+        if !self.is_offline(name) {
+            return Ok(());
+        }
+        for file in [WHITELIST_FILE, OPS_FILE] {
+            let path = self.server_dir(name).join(file);
+            let mut entries = read_entries(&path)?;
+            let mut fixed = false;
+            for entry in &mut entries {
+                let right = offline_uuid(&entry.name);
+                if entry.uuid != right {
+                    entry.uuid = right;
+                    fixed = true;
+                }
+            }
+            if fixed {
+                write_entries(&path, &entries)?;
+            }
+        }
+        Ok(())
     }
 
     /// The ID of someone on the friends list, as the server's own files have it.
@@ -313,6 +391,46 @@ impl Oreyard {
                 name: player.to_string(),
             }),
         }
+    }
+}
+
+/// Puts a player on an offline server's list, with the ID made from their name. Someone there
+/// under the same name makes way: in offline mode "riya" and "Riya" have different IDs, and
+/// only the one they really use gets them in.
+fn list_by_name(dir: &Path, player: &str) -> Result<()> {
+    let path = dir.join(WHITELIST_FILE);
+    let mut whitelist = read_entries(&path)?;
+    let uuid = offline_uuid(player);
+    if whitelist.iter().any(|e| e.name == player && e.uuid == uuid) {
+        return Ok(());
+    }
+    whitelist.retain(|e| !e.name.eq_ignore_ascii_case(player));
+    whitelist.push(Entry {
+        uuid,
+        name: player.to_string(),
+        extra: Map::new(),
+    });
+    write_entries(&path, &whitelist)
+}
+
+/// Takes a player off one of the lists, if they're on it.
+fn take_off(path: &PathBuf, player: &str) -> Result<()> {
+    let mut entries = read_entries(path)?;
+    let before = entries.len();
+    entries.retain(|e| !e.name.eq_ignore_ascii_case(player));
+    if entries.len() != before {
+        write_entries(path, &entries)?;
+    }
+    Ok(())
+}
+
+/// Can this version's commands pick players with `@a[...]`? Since Minecraft 1.13. (`op` with
+/// a name still works before that.)
+fn has_selectors(version: &str) -> bool {
+    let mut parts = version.split('.').map(|part| part.parse().unwrap_or(0));
+    match (parts.next(), parts.next()) {
+        (Some(1), Some(minor)) => minor >= 13_u32,
+        _ => true,
     }
 }
 
@@ -556,7 +674,7 @@ mod tests {
 
         // Adding again changes nothing; removing takes them off both lists.
         oreyard
-            .change_friends("smp", &FriendChange::Add("kabir".into()))
+            .change_friends("smp", &FriendChange::Add("Kabir".into()))
             .unwrap();
         assert_eq!(oreyard.friends("smp").unwrap().len(), 2);
         oreyard
@@ -574,6 +692,95 @@ mod tests {
             .change_friends("smp", &FriendChange::WhitelistOn)
             .unwrap();
         assert!(oreyard.whitelist_on("smp"));
+    }
+
+    #[test]
+    fn friends_of_a_running_offline_server_get_the_right_id() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        let dir = oreyard.create_test_server("smp").unwrap();
+        fs::write(dir.join("server.properties"), "online-mode=false\n").unwrap();
+        // What Vanilla 26.3 writes for `whitelist add Kabir`: in small letters, so it's another ID.
+        fs::write(
+            dir.join(WHITELIST_FILE),
+            r#"[{"uuid":"dd78ed15-a3d9-3784-af75-274af109a940","name":"kabir"}]"#,
+        )
+        .unwrap();
+        let change =
+            |change: FriendChange, playing| oreyard.change_running_friends("smp", &change, playing);
+        let whitelist = || fs::read_to_string(dir.join(WHITELIST_FILE)).unwrap();
+
+        let commands = change(FriendChange::Add("Kabir".into()), false).unwrap();
+        assert_eq!(commands, ["whitelist reload"]);
+        assert!(whitelist().contains("44eaecf0-b3c4-3ea1-ba93-21d85e74bdef"));
+        assert!(!whitelist().contains("dd78ed15"));
+        assert!(change(FriendChange::Add("Kabir\nstop".into()), false).is_err());
+
+        // Admins: only while they play, where Vanilla can't look the ID up wrongly.
+        let admin = FriendChange::SetAdmin("Kabir".into(), true);
+        assert_eq!(
+            change(admin.clone(), true).unwrap(),
+            ["op @a[name=Kabir,limit=1]"]
+        );
+        assert!(matches!(
+            change(admin, false),
+            Err(Error::AdminNotPlaying { .. })
+        ));
+
+        fs::write(dir.join(OPS_FILE), r#"[{"uuid":"x","name":"Kabir"}]"#).unwrap();
+        let remove = FriendChange::Remove("Kabir".into());
+        // Still an admin, who could come straight back: not taken off halfway.
+        assert!(change(remove.clone(), false).is_err());
+        assert!(whitelist().contains("Kabir"));
+        assert_eq!(
+            change(remove, true).unwrap(),
+            ["deop @a[name=Kabir,limit=1]", "whitelist reload"]
+        );
+        assert!(!whitelist().contains("Kabir"));
+    }
+
+    #[test]
+    fn a_running_online_server_looks_friends_up_itself() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        oreyard.create_test_server("smp").unwrap();
+        assert_eq!(
+            oreyard
+                .change_running_friends("smp", &FriendChange::Add("Kabir".into()), false)
+                .unwrap(),
+            ["whitelist add Kabir"]
+        );
+    }
+
+    #[test]
+    fn mends_the_ids_of_an_offline_server() {
+        let temp = tempfile::tempdir().unwrap();
+        let oreyard = Oreyard::at(temp.path());
+        let dir = oreyard.create_test_server("smp").unwrap();
+        // Mojang's Kabir, not this server's.
+        let wrong = r#"[{"uuid":"4821bad6-6bc3-44c0-9861-f9fc38e40215","name":"Kabir","level":4}]"#;
+        for file in [WHITELIST_FILE, OPS_FILE] {
+            fs::write(dir.join(file), wrong).unwrap();
+        }
+        // In online mode it's the right one.
+        oreyard.fix_offline_ids("smp").unwrap();
+        assert_eq!(fs::read_to_string(dir.join(WHITELIST_FILE)).unwrap(), wrong);
+
+        fs::write(dir.join("server.properties"), "online-mode=false\n").unwrap();
+        oreyard.fix_offline_ids("smp").unwrap();
+        for file in [WHITELIST_FILE, OPS_FILE] {
+            let text = fs::read_to_string(dir.join(file)).unwrap();
+            assert!(text.contains("44eaecf0-b3c4-3ea1-ba93-21d85e74bdef"));
+            assert!(text.contains("\"level\": 4"));
+        }
+    }
+
+    #[test]
+    fn knows_which_versions_have_selectors() {
+        assert!(!has_selectors("1.12.2"));
+        assert!(has_selectors("1.13"));
+        assert!(has_selectors("1.21.10"));
+        assert!(has_selectors("26.3"));
     }
 
     #[test]
