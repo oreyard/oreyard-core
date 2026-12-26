@@ -7,9 +7,16 @@
 
 <p align="center">Create, run and back up Minecraft servers from your terminal.</p>
 
+> [!IMPORTANT]
+> **Oreyard Core has moved into [oreyard/oreyard](https://github.com/oreyard/oreyard)**, with its whole history.
+> Its code is now in [`crates/oreyard-core`](https://github.com/oreyard/oreyard/tree/main/crates/oreyard-core),
+> and the `oreyard` command comes with the Oreyard app (`oreyard --help`) from version 0.1.10, with nothing else
+> to install. This repository is kept read-only; its releases up to 0.1.9 stay here. Please open issues and pull
+> requests on [oreyard/oreyard](https://github.com/oreyard/oreyard).
+
 <p align="center">
   <a href="https://oreyard.suraniharsh.com/github"><b>Website</b></a> ·
-  <a href="https://github.com/oreyard/oreyard-core/releases/latest"><b>Download</b></a> ·
+  <a href="https://github.com/oreyard/oreyard/releases/latest"><b>Download</b></a> ·
   <a href="https://discord.gg/vnRXtwZqG2"><b>Discord</b></a>
 </p>
 
